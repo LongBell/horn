@@ -1,40 +1,65 @@
 //! ConsoleTransport — Windows ConPTY pseudo-console transport.
 //!
-//! Uses CreatePseudoConsole / ResizePseudoConsole / ClosePseudoConsole,
-//! CreateProcessW (via STARTUPINFOEXW with PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE),
-//! ReadConsoleOutputW for stdout, and WriteConsoleInputW for stdin.
+//! Architecture (per the real Win32 ConPTY contract):
+//! 1. Create two anonymous pipes with `CreatePipe`:
+//!    - "input" pipe: our write end feeds the pseudo console's stdin.
+//!    - "output" pipe: our read end drains the pseudo console's stdout.
+//! 2. `CreatePseudoConsole(size, input_read, output_write, 0)` creates the HPCON and
+//!    internally duplicates the handles we hand it, so we close our copies of
+//!    `input_read` / `output_write` right after the call.
+//! 3. Launch the child shell with `CreateProcessW`, passing a `STARTUPINFOEXW` whose
+//!    attribute list carries `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` bound to the HPCON.
+//! 4. Byte I/O against the pseudo console is just `ReadFile`/`WriteFile` on the pipe
+//!    handles we kept (`output_read` for incoming data, `input_write` for outgoing) —
+//!    there is no console-buffer API involved once the pty is wired up.
+//! 5. `ResizePseudoConsole` / `ClosePseudoConsole` complete the lifecycle.
 
-use horn_transport::{Transport, TransportEvent, TransportError};
+use horn_transport::{ConnectionStatus, Transport, TransportEvent, TransportError};
 use tokio::sync::mpsc;
-use windows::{
-    core::*,
-    Win32::Foundation::*,
-    Win32::System::Console::*,
-    Win32::System::Threading::*,
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+use windows::Win32::System::Console::{
+    ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON,
+};
+use windows::Win32::System::Pipes::CreatePipe;
+use windows::Win32::System::Threading::{
+    CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
+    TerminateProcess, UpdateProcThreadAttribute, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW,
+    STARTUPINFOW,
+    CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
 };
 
-/// Opaque handle for the pseudo-console.
-/// HPCON in the Windows API is a typedef for HANDLE (*mut c_void), but we store
-/// it as *mut c_void internally to avoid unnecessary pointer arithmetic.
-type ConHandle = *mut core::ffi::c_void;
+/// Map a windows-rs `windows_core::Error`/other display-able error into our own
+/// transport-wide error type. Kept as a free function (not a `From` impl) because
+/// `windows::core::Error` lives in a dependency we don't own.
+fn io_err(context: &str, e: impl std::fmt::Display) -> TransportError {
+    TransportError::Io(format!("{context}: {e}"))
+}
 
 /// ConsoleTransport backed by a Windows ConPTY pseudo-console.
 pub struct ConsoleTransport {
     config: crate::ConsoleConfig,
-    /// The pseudo-console handle (HPCON), stored as raw pointer.
-    console: Option<ConHandle>,
-    /// Child process ID (stored for potential future use).
+    /// The pseudo-console handle (HPCON).
+    console: Option<HPCON>,
+    /// Our end of the pipe we write child-stdin bytes into.
+    input_write: Option<HANDLE>,
+    /// Our end of the pipe we read child-stdout bytes from.
+    output_read: Option<HANDLE>,
+    child_process: Option<HANDLE>,
+    child_thread: Option<HANDLE>,
     child_pid: Option<u32>,
-    /// Flag to signal the background reader thread to stop.
     running: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Join handle for the output reader thread, dropped on disconnect.
     _reader_thread: Option<std::thread::JoinHandle<()>>,
-    /// mpsc channel for transport events.
     receiver: Option<mpsc::Receiver<TransportEvent>>,
     tx: mpsc::Sender<TransportEvent>,
     connected: std::sync::atomic::AtomicBool,
 }
 
+// SAFETY: all Windows HANDLE/HPCON values here are process-global kernel handles;
+// moving them across threads is sound as long as we don't call ConPTY's non-thread-safe
+// setup functions concurrently, which our connect()/disconnect() guard against via
+// the `connected` flag.
 unsafe impl Send for ConsoleTransport {}
 unsafe impl Sync for ConsoleTransport {}
 
@@ -45,6 +70,10 @@ impl ConsoleTransport {
         Self {
             config,
             console: None,
+            input_write: None,
+            output_read: None,
+            child_process: None,
+            child_thread: None,
             child_pid: None,
             running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             _reader_thread: None,
@@ -59,262 +88,200 @@ impl ConsoleTransport {
         let con = self.console.ok_or(TransportError::NotConnected)?;
         // SAFETY: con is a valid HPCON from CreatePseudoConsole.
         unsafe {
-            ResizePseudoConsole(HPCON(con), COORD { X: cols as i16, Y: rows as i16 })
-                .map_err(|e| TransportError::Io(e.to_string()))?;
+            ResizePseudoConsole(con, COORD { X: cols as i16, Y: rows as i16 })
+                .map_err(|e| io_err("ResizePseudoConsole failed", e))?;
         }
         Ok(())
     }
 
-    /// Build a wide (UTF-16) null-terminated string from an ASCII/UTF-8 path.
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
     }
 
-    // ── Child process creation ───────────────────────────────────────
-
     /// Start the child shell process inside the pseudo-console.
-    fn start_process(&mut self, con: ConHandle) -> Result<(), TransportError> {
-        let cmd_wide = Self::to_wide(self.config.shell.executable());
+    fn start_process(&mut self, con: HPCON) -> Result<(), TransportError> {
+        let mut cmd_wide = Self::to_wide(self.config.shell.executable());
 
-        // Initialize PROC_THREAD_ATTRIBUTE_LIST to hold the PSEUDOCONSOLE attribute.
+        // First call to get required PROC_THREAD_ATTRIBUTE_LIST size.
         let mut attr_size: usize = 0;
         unsafe {
-            if InitializeProcThreadAttributeList(
-                None,
-                1,          // only one attribute: PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
-                0,
-                &mut attr_size,
-            )
-            .is_err()
-            {
-                return Err(TransportError::Io(
-                    "InitializeProcThreadAttributeList(first) failed".into(),
-                ));
-            }
-        }
-
-        let attr_bytes: Box<[u8]> = vec![0u8; attr_size].into_boxed_slice();
-        let attr_ptr = attr_bytes.as_ptr() as *mut PROC_THREAD_ATTRIBUTE_LIST;
-
-        // Second call: actually initialize the attribute list.
-        unsafe {
-            if InitializeProcThreadAttributeList(
-                Some(attr_ptr),
+            // Expected to fail with ERROR_INSUFFICIENT_BUFFER; we only want attr_size.
+            let _ = InitializeProcThreadAttributeList(
+                LPPROC_THREAD_ATTRIBUTE_LIST::default(),
                 1,
                 0,
                 &mut attr_size,
-            )
-            .is_err()
-            {
-                return Err(TransportError::Io(
-                    "InitializeProcThreadAttributeList(second) failed".into(),
-                ));
-            }
+            );
+        }
+        if attr_size == 0 {
+            return Err(TransportError::Io(
+                "InitializeProcThreadAttributeList(size probe) returned 0".into(),
+            ));
         }
 
-        // Set the PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE attribute.
-        let attr = PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize;
+        let mut attr_bytes: Vec<u8> = vec![0u8; attr_size];
+        let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_bytes.as_mut_ptr() as *mut _);
+
+        // Second call to actually initialize the list.
         unsafe {
-            if UpdateProcThreadAttribute(
-                Some(attr_ptr),
-                0,
-                attr,
-                std::mem::transmute(con), // HPCON → void* for lpValue
-                std::mem::size_of::<ConHandle>(),
-                None,       // lpPreviousValue (optional)
-                None,       // lpReturnSize (optional)
-            )
-            .is_err()
-            {
-                return Err(TransportError::Io(
-                    "UpdateProcThreadAttribute failed".into(),
-                ));
-            }
+            InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size)
+                .map_err(|e| io_err("InitializeProcThreadAttributeList failed", e))?;
         }
 
-        let startup_info = STARTUPINFOWEX {
-            cb: std::mem::size_of::<STARTUPINFOWEX>() as u32,
-            lpAttributeList: attr_ptr,
-            ..Default::default()
+        // Set the PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE attribute to our HPCON.
+        let con_box = con; // HPCON is Copy; take its address for UpdateProcThreadAttribute.
+        let result = unsafe {
+            UpdateProcThreadAttribute(
+                attr_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+                Some(&con_box as *const HPCON as *const core::ffi::c_void),
+                std::mem::size_of::<HPCON>(),
+                None,
+                None,
+            )
+        };
+        if let Err(e) = result {
+            unsafe { DeleteProcThreadAttributeList(attr_list) };
+            return Err(io_err("UpdateProcThreadAttribute failed", e));
+        }
+
+        let startup_info_ex = STARTUPINFOEXW {
+            StartupInfo: STARTUPINFOW {
+                cb: std::mem::size_of::<STARTUPINFOEXW>() as u32,
+                ..Default::default()
+            },
+            lpAttributeList: attr_list,
         };
 
-        let mut proc_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-
-        // Flags: CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT.
-        // We use CREATE_NEW_CONSOLE (0x00000010) so the system creates a real console for us,
-        // and then PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE redirects it to our pseudo-console.
+        let mut proc_info = PROCESS_INFORMATION::default();
         let creation_flags =
-            CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_CONSOLE;
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE;
 
-        let cmd_wide_owned = cmd_wide.clone();
-        unsafe {
+        let create_result = unsafe {
             CreateProcessW(
-                None,                            // lpApplicationName (use lpCommandLine)
-                PWSTR(cmd_wide_owned.as_mut_ptr()), // lpCommandLine  — must be mutable!
-                None,                            // lpProcessAttributes
-                None,                            // lpThreadAttributes
-                false,                           // bInheritHandles (ConPTY attribute handles it)
+                windows::core::PCWSTR::null(),
+                windows::core::PWSTR(cmd_wide.as_mut_ptr()),
+                None,
+                None,
+                false,
                 creation_flags,
-                None,                            // lpEnvironment (inherit parent)
-                None,                            // lpCurrentDirectory (inherit parent)
-                std::mem::transmute(&startup_info), // lpStartupInfo
-                &mut proc_info,                  // lpProcessInformation
+                None,
+                windows::core::PCWSTR::null(),
+                &startup_info_ex.StartupInfo as *const STARTUPINFOW,
+                &mut proc_info,
             )
-            .map_err(|e| {
-                DeleteProcThreadAttributeList(attr_ptr);
-                TransportError::Io(format!("CreateProcessW failed: {e}"))
-            })?;
+        };
+
+        unsafe { DeleteProcThreadAttributeList(attr_list) };
+
+        if let Err(e) = create_result {
+            return Err(io_err("CreateProcessW failed", e));
         }
 
-        // Release the attribute list — no longer needed after CreateProcess.
-        unsafe { DeleteProcThreadAttributeList(attr_ptr) };
-
         self.child_pid = Some(proc_info.dwProcessId);
+        self.child_process = Some(proc_info.hProcess);
+        self.child_thread = Some(proc_info.hThread);
+
+        // Start the background output reader thread.
+        if let Some(output_read) = self.output_read {
+            let join_handle = self.spawn_output_reader(output_read)?;
+            self._reader_thread = Some(join_handle);
+        }
 
         Ok(())
     }
 
-    // ── Output reader (background thread) ────────────────────────────
-
-    /// Start a background thread that polls the pseudo-console character buffer.
-    fn start_output_reader(&mut self, con: ConHandle) -> Result<(), TransportError> {
+    /// Spawn a background thread that blocks on ReadFile against the ConPTY output pipe.
+    fn spawn_output_reader(
+        &self,
+        output_read: HANDLE,
+    ) -> Result<std::thread::JoinHandle<()>, TransportError> {
         let tx = self.tx.clone();
         let running = self.running.clone();
-
-        // Keep a strong Arc alive for the spawned thread.
-        let _guard = self.running.clone();
+        // SAFETY: HANDLE is a plain kernel handle (isize-sized); transferring ownership
+        // of the raw value into the thread closure is sound, the thread exclusively
+        // owns it for the duration of the read loop.
+        struct SendHandle(HANDLE);
+        unsafe impl Send for SendHandle {}
+        let handle = SendHandle(output_read);
 
         let join_handle = std::thread::Builder::new()
             .name("console-output-reader".into())
             .spawn(move || {
-                // Allocate output buffer: 4096 CHAR_INFO entries × 4 bytes each = 16 KB.
-                const BUFFER_CHARS: usize = 4096;
-                let mut buffer: [CHAR_INFO; BUFFER_CHARS] = unsafe { std::mem::zeroed() };
+                let handle = handle;
+                let mut buf = [0u8; 4096];
+                running.store(true, std::sync::atomic::Ordering::SeqCst);
 
                 while running.load(std::sync::atomic::Ordering::SeqCst) {
-                    // Read a rectangular region of character attributes.
-                    let size = COORD { X: 80, Y: 24 };
-                    let mut coord_read = COORD { X: 0, Y: 0 };
-                    let mut rect = SMALL_RECT {
-                        Left: 0,
-                        Top: 0,
-                        Right: 79,
-                        Bottom: 23,
+                    let mut bytes_read: u32 = 0;
+                    // SAFETY: handle.0 is a valid, open pipe HANDLE for the lifetime
+                    // of this loop (closed only after `running` is cleared).
+                    let ok = unsafe {
+                        ReadFile(handle.0, Some(&mut buf), Some(&mut bytes_read), None)
                     };
-
-                    // SAFETY: con is a valid HPCON (HANDLE) from CreatePseudoConsole.
-                    if unsafe {
-                        ReadConsoleOutputW(
-                            HANDLE(con as isize),  // hConsoleOutput = HPCON as HANDLE
-                            &mut buffer[..],
-                            size,
-                            coord_read,
-                            &mut rect,
-                        )
-                    }
-                    .is_ok()
-                    {
-                        let width = (rect.Right - rect.Left + 1) as usize;
-                        let height = (rect.Bottom - rect.Top + 1) as usize;
-                        let count = width * height;
-
-                        if count > 0 && count <= BUFFER_CHARS {
-                            // SAFETY: CHAR_INFO is a union of u16 types (AsciiChar/UnicodeChar),
-                            // both the same size. Reading bytes and converting to chars is safe.
-                            let data: Vec<u8> = unsafe {
-                                std::slice::from_raw_parts(
-                                    buffer.as_ptr() as *const u8,
-                                    count * 4, // CHAR_INFO = union(2B) + Attributes(2B)
-                                )
-                            }
-                            .chunks_exact(4)
-                            .filter_map(|chunk| {
-                                let u16_val = u16::from_le_bytes([chunk[0], chunk[1]]);
-                                // Skip non-printable characters (control codes).
-                                if u16_val == 0 || u16_val > 127 {
-                                    None
-                                } else {
-                                    Some(u16_val as u8)
-                                }
-                            })
-                            .collect();
-
-                            if !data.is_empty() {
-                                let _ = tx.try_send(TransportEvent::Data(data));
-                            }
+                    match ok {
+                        Ok(()) if bytes_read > 0 => {
+                            let data = buf[..bytes_read as usize].to_vec();
+                            let _ = tx.try_send(TransportEvent::Data(data));
+                        }
+                        Ok(()) => {
+                            // Zero-byte read: pipe still open but nothing pending yet.
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => {
+                            // Pipe broken (child exited / pty closed) — stop reading.
+                            break;
                         }
                     }
-
-                    // 10ms sleep between polls — good balance between latency and CPU.
-                    std::thread::sleep(std::time::Duration::from_millis(10));
                 }
             })
-            .map_err(|e| TransportError::Io(format!("Failed to spawn output reader: {e}")))?;
+            .map_err(|e| TransportError::Io(format!("Failed to spawn output reader thread: {e}")))?;
 
-        self._reader_thread = Some(join_handle);
-        Ok(())
+        Ok(join_handle)
     }
 
-    // ── Input writing (async, from send()) ───────────────────────────
-
-    /// Write raw bytes as keyboard input into the pseudo-console.
+    /// Write raw bytes to the pseudo console's stdin pipe.
     fn write_input(&self, data: &[u8]) -> Result<(), TransportError> {
-        let con = self.console.ok_or(TransportError::NotConnected)?;
-
-        for &byte in data {
-            // Convert each byte to a KEY_EVENT_RECORD and send via WriteConsoleInputW.
-            let key_event = KEY_EVENT_RECORD {
-                bKeyDown: true.into(),
-                wRepeatCount: 1,
-                wVirtualKeyCode: 0,    // automatic mapping from uChar (ANSI)
-                wVirtualScanCode: 0,
-                uChar: UNICODE_CHAR {
-                    UnicodeChar: byte as u16,
-                },
-                dwControlKeyState: 0,
-            };
-
-            let mut events_written: u32 = 0;
-            // SAFETY: con is a valid HPCON from CreatePseudoConsole.
-            unsafe {
-                WriteConsoleInputW(
-                    HANDLE(con as isize),      // hConsoleInput = HPCON as HANDLE
-                    &[key_event],               // buffer must be slice, not single ref
-                    &mut events_written,        // lpNumberOfEventsWritten
-                )
-                .map_err(|e| {
-                    TransportError::Io(format!("WriteConsoleInputW failed: {e}"))
-                })?;
-            }
+        let handle = self.input_write.ok_or(TransportError::NotConnected)?;
+        let mut bytes_written: u32 = 0;
+        // SAFETY: handle is a valid, open pipe HANDLE owned by this ConsoleTransport.
+        unsafe {
+            WriteFile(handle, Some(data), Some(&mut bytes_written), None)
+                .map_err(|e| io_err("WriteFile failed", e))?;
         }
-
         Ok(())
     }
-}
 
-// ── Disconnect / Cleanup ──────────────────────────────────────────────
-
-impl ConsoleTransport {
     fn emit(&self, event: TransportEvent) {
         let _ = self.tx.try_send(event);
     }
 
-    /// Close the pseudo-console and terminate all resources.
     fn cleanup(&mut self) {
-        // Stop the reader thread.
         self.running.store(false, std::sync::atomic::Ordering::SeqCst);
 
-        // Close the pseudo-console handle.
+        if let Some(proc) = self.child_process.take() {
+            // SAFETY: proc is a valid HANDLE from CreateProcessW; best-effort terminate.
+            unsafe {
+                let _ = TerminateProcess(proc, 0);
+                let _ = CloseHandle(proc);
+            }
+        }
+        if let Some(thread) = self.child_thread.take() {
+            unsafe { let _ = CloseHandle(thread); }
+        }
         if let Some(con) = self.console.take() {
             // SAFETY: con is a valid HPCON from CreatePseudoConsole.
-            unsafe { ClosePseudoConsole(HPCON(con)) };
+            unsafe { ClosePseudoConsole(con) };
         }
-
-        self._reader_thread = None;
+        if let Some(h) = self.input_write.take() {
+            unsafe { let _ = CloseHandle(h); }
+        }
+        if let Some(h) = self.output_read.take() {
+            unsafe { let _ = CloseHandle(h); }
+        }
     }
 }
-
-// ── Transport Trait Implementation ────────────────────────────────────
 
 #[async_trait::async_trait]
 impl Transport for ConsoleTransport {
@@ -323,45 +290,64 @@ impl Transport for ConsoleTransport {
             return Err(TransportError::AlreadyConnected);
         }
 
-        // Signal connecting.
         self.emit(TransportEvent::StatusChanged(ConnectionStatus::Connecting));
 
-        // Create the pseudo-console with config dimensions.
         let size = COORD {
             X: self.config.initial_cols as i16,
             Y: self.config.initial_rows as i16,
         };
 
-        // Allocate output handle — ConPTY fills this in.
-        let mut con_handle: Option<HANDLE> = None;
+        // Pipe #1: our write end feeds the pty's stdin; conpty reads from `in_read`.
+        let mut in_read = HANDLE::default();
+        let mut in_write = HANDLE::default();
+        // Pipe #2: conpty writes to `out_write`; our read end drains it as stdout.
+        let mut out_read = HANDLE::default();
+        let mut out_write = HANDLE::default();
 
-        // SAFETY: all params are valid (size coords, null input handle).
-        let result: Result<HPCON, Error> = unsafe {
-            CreatePseudoConsole(size, HANDLE(0), &mut con_handle, 0)
+        unsafe {
+            CreatePipe(&mut in_read, &mut in_write, None, 0)
+                .map_err(|e| io_err("CreatePipe(stdin) failed", e))?;
+            if let Err(e) = CreatePipe(&mut out_read, &mut out_write, None, 0) {
+                let _ = CloseHandle(in_read);
+                let _ = CloseHandle(in_write);
+                return Err(io_err("CreatePipe(stdout) failed", e));
+            }
+        }
+
+        let hpc_result = unsafe { CreatePseudoConsole(size, in_read, out_write, 0) };
+
+        // The pseudo console duplicates these handles internally; our copies of the
+        // "far" ends are no longer needed regardless of success or failure.
+        unsafe {
+            let _ = CloseHandle(in_read);
+            let _ = CloseHandle(out_write);
+        }
+
+        let con = match hpc_result {
+            Ok(hpc) => hpc,
+            Err(e) => {
+                unsafe {
+                    let _ = CloseHandle(in_write);
+                    let _ = CloseHandle(out_read);
+                }
+                return Err(io_err("CreatePseudoConsole failed", e));
+            }
         };
 
-        match result {
-            Ok(hpc) => {
-                let con_ptr = hpc.0; // Extract the raw *mut c_void from HPCON.
-                self.console = Some(con_ptr);
+        self.console = Some(con);
+        self.input_write = Some(in_write);
+        self.output_read = Some(out_read);
 
-                // Start the child process inside the pseudo-console.
-                self.start_process(con_ptr)?;
-
-                // Store PID for future reference.
-                // (already stored in start_process)
-
-                // Start the background output reader.
-                self.start_output_reader(con_ptr)?;
-
+        match self.start_process(con) {
+            Ok(()) => {
                 self.connected.store(true, std::sync::atomic::Ordering::SeqCst);
                 self.emit(TransportEvent::StatusChanged(ConnectionStatus::Connected));
-
                 Ok(())
             }
-            Err(e) => Err(TransportError::Io(format!(
-                "CreatePseudoConsole failed: {e}"
-            ))),
+            Err(e) => {
+                self.cleanup();
+                Err(e)
+            }
         }
     }
 
@@ -369,7 +355,6 @@ impl Transport for ConsoleTransport {
         if !self.connected.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(TransportError::NotConnected);
         }
-
         self.write_input(data)
     }
 
@@ -380,7 +365,6 @@ impl Transport for ConsoleTransport {
     fn disconnect(&mut self) {
         if self.connected.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.cleanup();
-            // Drop the receiver channel to signal that no more events will arrive.
             drop(self.receiver.take());
         }
     }
@@ -388,12 +372,7 @@ impl Transport for ConsoleTransport {
 
 impl Drop for ConsoleTransport {
     fn drop(&mut self) {
-        // Ensure resources are released even if disconnect() wasn't called explicitly.
         self.connected.store(false, std::sync::atomic::Ordering::SeqCst);
-        self.running.store(false, std::sync::atomic::Ordering::SeqCst);
-        if let Some(con) = self.console.take() {
-            // SAFETY: con is a valid HPCON from CreatePseudoConsole.
-            unsafe { ClosePseudoConsole(HPCON(con)) };
-        }
+        self.cleanup();
     }
 }

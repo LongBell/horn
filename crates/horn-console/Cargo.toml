@@ -13,10 +13,11 @@ horn-transport = { path = "../horn-transport" }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
-    "Win32_Foundation",       # HANDLE, BOOL, STATUS, etc.
-    "Win32_Security",         # SECURITY_ATTRIBUTES
-    "Win32_System_Console",   # ConPTY: CreatePseudoConsole, etc.
-    "Win32_System_WindowsProgramming",  # STARTUPINFOEXW, PROC_THREAD_ATTRIBUTE_LIST
-    "Win32_System_Threading",   # CreateProcessW, CloseHandle, Sleep
-    "Win32_UI_Input_KeyboardAndMouse", # KEY_EVENT_RECORD
+    "Win32_Foundation",              # HANDLE, BOOL, CloseHandle, etc.
+    "Win32_Security",                # SECURITY_ATTRIBUTES
+    "Win32_System_Console",          # ConPTY: CreatePseudoConsole, ResizePseudoConsole, ClosePseudoConsole, COORD
+    "Win32_System_Threading",        # CreateProcessW, STARTUPINFOEXW, PROC_THREAD_ATTRIBUTE_*, PROCESS_INFORMATION, TerminateProcess
+    "Win32_System_Pipes",            # CreatePipe — anonymous pipes feeding the pseudo console
+    "Win32_Storage_FileSystem",      # ReadFile / WriteFile on the pipe handles
+    "Win32_System_IO",               # OVERLAPPED (referenced by ReadFile/WriteFile signatures)
 ] }

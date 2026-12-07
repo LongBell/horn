@@ -14,18 +14,13 @@ UART → Console(ConPTY) → SSH → Macro/Session UI
 | Phase 0 | workspace skeleton + cross-compile 驗證 | ✅ 完成 | cargo build --workspace 全過 | baseline |
 | Phase 1a | horn-transport (UART) | ✅ 完成 | 4/4 tests pass | baseline |
 | Phase 1b | horn-terminal (AnsiParser/ScreenBuffer) | ✅ 完成 | 20/20 tests pass | baseline |
-| Phase 2 | horn-console (ConPTY) | 🔄 進行中(委派本地模型執行中,delegation_id=deleg_7f27d4dc, subagent sa-0-92b46a7f) | 尚未驗收 | 尚未 commit |
+| Phase 2 | horn-console (ConPTY) | ✅ 完成(本地模型出初稿,但 cross-compile 42 錯誤;架構師直接重寫 console_transport_windows.rs 修正) | native build/test 7/7 pass + workspace build pass + cross-compile 0 errors | 見下方 commit |
 | Phase 3 | SSH transport | ⬜ 未開始 | - | - |
 | Phase 4 | Macro / Session UI | ⬜ 未開始 | - | - |
 
-## 當前任務細節(Phase 2 — horn-console)
-- 目標:新增 `crates/horn-console`,實作 `ConsoleTransport`(`cfg(windows)` 真實 ConPTY + `cfg(not(windows))` stub 雙軌設計)
-- 驗收標準:
-  1. `cargo build --package horn-console`(native macOS)
-  2. `cargo test --package horn-console`(native macOS,3-4 個不依賴真實 Windows 的單元測試)
-  3. `cargo build --package horn-console --target x86_64-pc-windows-gnu`(交叉編譯,**最重要驗收項**)
-  4. 報告寫入 `docs/phase1-console-report.md`
-- 若斷電時此任務仍在背景執行:本機 Ollama subagent 進程會被直接砍斷,**不會自動恢復**,已寫入磁碟但未 commit 的檔案可能不完整。
+## 當前任務細節(Phase 2 — horn-console)✅ 已完成
+- 詳細過程、問題與修正見 `docs/phase1-console-report.md`
+- 下一步:Phase 3 — SSH transport
 
 ## 斷電後接續指令
 重開機、重新啟動 Hermes 後,直接對我說:
