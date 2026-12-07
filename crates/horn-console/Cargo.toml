@@ -1,0 +1,22 @@
+[package]
+name = "horn-console"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+thiserror = "1"
+horn-transport = { path = "../horn-transport" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",       # HANDLE, BOOL, STATUS, etc.
+    "Win32_Security",         # SECURITY_ATTRIBUTES
+    "Win32_System_Console",   # ConPTY: CreatePseudoConsole, etc.
+    "Win32_System_WindowsProgramming",  # STARTUPINFOEXW, PROC_THREAD_ATTRIBUTE_LIST
+    "Win32_System_Threading",   # CreateProcessW, CloseHandle, Sleep
+    "Win32_UI_Input_KeyboardAndMouse", # KEY_EVENT_RECORD
+] }

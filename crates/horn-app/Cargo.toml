@@ -1,0 +1,14 @@
+[package]
+name = "horn-app"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "horn"
+path = "src/main.rs"
+
+[dependencies]
+horn-core = { path = "../horn-core" }
+eframe = "0.33"

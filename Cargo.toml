@@ -1,0 +1,15 @@
+[workspace]
+members = [
+    "crates/horn-core",
+    "crates/horn-transport",
+    "crates/horn-app",
+    "crates/horn-terminal",
+    "crates/horn-console",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Horn Contributors"]
+license = "MIT"
