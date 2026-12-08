@@ -11,3 +11,20 @@ tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
 thiserror = "1"
 serde = { version = "1", features = ["derive"] }
+russh = "0.65"
+bytes = "1"
+futures = "0.3"
+
+[target.'cfg(not(windows))'.dependencies]
+openssl-sys = { version = "0.9", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",              # HANDLE, BOOL, CloseHandle, etc.
+    "Win32_Security",                # SECURITY_ATTRIBUTES
+    "Win32_System_Console",          # ConPTY: CreatePseudoConsole, ResizePseudoConsole, ClosePseudoConsole, COORD
+    "Win32_System_Threading",        # CreateProcessW, STARTUPINFOEXW, PROC_THREAD_ATTRIBUTE_*, PROCESS_INFORMATION, TerminateProcess
+    "Win32_System_Pipes",            # CreatePipe — anonymous pipes feeding the pseudo console
+    "Win32_Storage_FileSystem",      # ReadFile / WriteFile on the pipe handles
+    "Win32_System_IO",               # OVERLAPPED (referenced by ReadFile/WriteFile signatures)
+] }

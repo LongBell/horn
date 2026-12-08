@@ -1,10 +1,10 @@
-//! Horn Transport — protocol-agnostic transport abstraction with a serial-port implementation.
+//! Horn Transport — protocol-agnostic transport abstraction with serial-port and pseudo-console implementations.
 //!
 //! # Example
 //! ```ignore
-//! use horn_transport::{SerialConfig, SerialTransport, Transport, available_ports};
-//! let cfg = SerialConfig::default();
-//! let ports = available_ports()?;  // list available COM ports
+//! use horn_transport::{SerialConfig, SerialTransport, ConsoleConfig, ConsoleShell, Transport};
+//! let cfg = ConsoleConfig::builder().shell(ConsoleShell::PowerShell).build();
+//! // let mut transport = ConsoleTransport::new(cfg);
 //! ```
 
 // ═══════════════ Connection Status ═══════════════
@@ -185,6 +185,67 @@ mod serial {
     }
 }
 
+// ═══════════════ Console Config ═══════════════
+/// Which shell to launch inside the pseudo-console.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsoleShell {
+    /// `%SystemRoot%\system32\cmd.exe` (default)
+    Cmd,
+    /// `%SystemRoot%\system32\WindowsPowerShell\v1.0\powershell.exe`
+    PowerShell,
+    /// Custom executable path or name (may include arguments).
+    Custom(String),
+}
+
+impl Default for ConsoleShell {
+    fn default() -> Self { Self::Cmd }
+}
+
+impl ConsoleShell {
+    /// Return the actual executable to launch.
+    pub fn executable(&self) -> &str {
+        match self {
+            Self::Cmd => "cmd.exe",
+            Self::PowerShell => "powershell.exe",
+            Self::Custom(cmd) => cmd,
+        }
+    }
+
+    /// Returns the human-readable name.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Cmd => "cmd.exe",
+            Self::PowerShell => "powershell.exe",
+            Self::Custom(c) => c,
+        }
+    }
+}
+
+/// Configuration for ConsoleTransport (ConPTY pseudo-console).
+#[derive(Debug, Clone)]
+pub struct ConsoleConfig {
+    /// Shell to launch. Defaults to `Cmd` (cmd.exe).
+    pub shell: ConsoleShell,
+    /// Initial console width in characters. Default 120.
+    pub initial_cols: u16,
+    /// Initial console height in characters. Default 40.
+    pub initial_rows: u16,
+    /// Codepage number for the console (e.g. 65001 = UTF-8, 936 = GBK, 437 = OEM-US).
+    /// If `None`, uses the system default codepage.
+    pub codepage: Option<u32>,
+}
+
+impl Default for ConsoleConfig {
+    fn default() -> Self {
+        Self {
+            shell: ConsoleShell::default(),
+            initial_cols: 120,
+            initial_rows: 40,
+            codepage: None,
+        }
+    }
+}
+
 // ═══════════════ SerialTransport Implementation ═══════════════
 mod serial_transport {
     use super::connection_status::ConnectionStatus;
@@ -196,16 +257,10 @@ mod serial_transport {
     use tokio::sync::mpsc;
 
     /// A serial-port transport backed by the `serialport` crate.
-    ///
-    /// The port is stored as an `Option<PortHandle>` — a single OS-level FD
-    /// shared via Arc for interior mutability between the async send path
-    /// and the blocking reader thread.
     pub struct SerialTransport {
         config: SerialConfig,
-        /// Port handle (created in connect(), dropped in disconnect()).
         port: Option<PortHandle>,
         connected: AtomicBool,
-        /// Wrap receiver in Option so mem::take/replace work (receiver moved out on first take).
         receiver: Option<mpsc::Receiver<TransportEvent>>,
         tx: mpsc::Sender<TransportEvent>,
     }
@@ -232,12 +287,9 @@ mod serial_transport {
                 .map_err(|e| TransportError::Io(e.to_string()))
         }
 
-        /// Build and open a serial port from config (blocking I/O),
-        /// then wrap in Arc<Mutex<>> for shared access.
+        /// Build and open a serial port from config (blocking I/O).
         fn open_and_share(&self) -> Result<PortHandle, TransportError> {
             let cfg = &self.config;
-            // serialport::new().open() returns a TTYPort on macOS.
-            // We box it as dyn SerialPort and wrap in Arc<Mutex<>> for sharing.
             let boxed: Box<dyn serialport::SerialPort> = serialport::new(&cfg.port_name, cfg.baud_rate)
                 .data_bits(cfg.data_bits.into())
                 .parity(cfg.parity.into())
@@ -248,12 +300,9 @@ mod serial_transport {
             Ok(PortHandle(Arc::new(Mutex::new(boxed))))
         }
 
-        /// Send data through the port (pattern-match on Arc for interior mutability).
         fn send_port(port: &Option<PortHandle>, data: &[u8]) -> TransportResult<()> {
             if let Some(PortHandle(arc)) = port {
                 let mut p = arc.lock().map_err(|e| TransportError::Io(e.to_string()))?;
-                // Method calls on Box<dyn SerialPort> go through vtable dispatch —
-                // no concrete-type resolution needed. Arc + Mutex just give interior mutability.
                 let _written = (*p).write(data).map_err(|e| TransportError::Io(e.to_string()))?;
                 Ok(())
             } else {
@@ -261,7 +310,6 @@ mod serial_transport {
             }
         }
 
-        /// Read data from the port (pattern-match on Arc for interior mutability).
         fn read_port(port: &Option<PortHandle>, buf: &mut [u8]) -> TransportResult<usize> {
             if let Some(PortHandle(arc)) = port {
                 let mut p = arc.lock().map_err(|e| TransportError::Io(e.to_string()))?;
@@ -272,7 +320,6 @@ mod serial_transport {
             }
         }
 
-        /// Set read timeout on the port.
         fn set_timeout_port(port: &Option<PortHandle>, ms: std::time::Duration) -> TransportResult<()> {
             if let Some(PortHandle(arc)) = port {
                 let mut p = arc.lock().map_err(|e| TransportError::Io(e.to_string()))?;
@@ -291,21 +338,16 @@ mod serial_transport {
                 return Err(TransportError::AlreadyConnected);
             }
 
-            // Signal Connecting.
             let _ = self.tx.send(TransportEvent::StatusChanged(ConnectionStatus::Connecting)).await;
 
-            // Open the serial port (blocking I/O), wrap in Arc<Mutex<>> for shared access.
             let handle = self.open_and_share()?;
-            // Clone the Arc before storing — background reader needs its own reference.
             let shared_arc = handle.0.clone();
 
             self.port = Some(handle);
             self.connected.store(true, Ordering::SeqCst);
 
-            // Signal Connected.
             let _ = self.tx.send(TransportEvent::StatusChanged(ConnectionStatus::Connected)).await;
 
-            // Spawn background reader thread (blocking I/O).
             let stop_flag = Arc::new(AtomicBool::new(false));
             let tx_for_reader = self.tx.clone();
             let shared_reader = shared_arc.clone();
@@ -319,12 +361,10 @@ mod serial_transport {
                             if stop_flag.load(Ordering::SeqCst) {
                                 break;
                             }
-                            // Set a short read timeout so we can exit promptly.
                             if reader.set_timeout(std::time::Duration::from_millis(100)).is_ok() {
                                 if let Ok(n) = reader.read(&mut buf) {
                                     if n > 0 {
                                         let data: Vec<u8> = buf[..n].to_vec();
-                                        // Non-blocking send — drop silently if receiver gone.
                                         let _ = tx_for_reader.try_send(TransportEvent::Data(data));
                                     }
                                 }
@@ -345,13 +385,11 @@ mod serial_transport {
         }
 
         fn take_receiver(&mut self) -> Option<mpsc::Receiver<TransportEvent>> {
-            // One-time return: first caller gets ownership, subsequent calls get None.
             self.receiver.take()
         }
 
         fn disconnect(&mut self) {
             if self.connected.swap(false, Ordering::SeqCst) {
-                // Drop port handle — closes serial port, reader thread will exit on next read iteration.
                 self.port.take();
             }
         }
@@ -372,7 +410,6 @@ mod serial_transport {
         use super::super::trait_def::Transport;
         use super::SerialTransport;
 
-        /// Test: SerialConfig builds with correct default values.
         #[test]
         fn test_serial_config_defaults() {
             let cfg = SerialConfig::default();
@@ -383,7 +420,6 @@ mod serial_transport {
             assert_eq!(cfg.flow_control, SerialFlowControl::None);
         }
 
-        /// Test: TransportError Display messages are correct.
         #[test]
         fn test_transport_error_display() {
             let io_err = TransportError::Io("device busy".to_string());
@@ -396,21 +432,133 @@ mod serial_transport {
             assert_eq!(format!("{already}"), "transport is already connected");
         }
 
-        /// Test: dyn Trait object can hold SerialTransport (type-level validation).
         #[test]
         fn test_trait_object_holds() {
             let cfg = SerialConfig::default();
             let _st: Box<dyn Transport> = Box::new(SerialTransport::new(cfg));
-            // Validate Sized via size_of — Box<dyn Trait> is a thin pointer.
             let sz: usize = std::mem::size_of::<Box<dyn Transport>>();
-            assert_eq!(sz, 16); // data ptr + vtable ptr on 64-bit
+            assert_eq!(sz, 16);
         }
 
-        /// Verify port enumeration doesn't panic (may return empty list on CI).
         #[test]
         fn test_port_listing() {
             let ports = super::available_ports();
             assert!(ports.is_ok(), "port listing must not error");
+        }
+    }
+}
+
+// ═══════════════ ConsoleTransport Implementation (platform-conditional) ═══════════════
+
+#[cfg(windows)]
+mod console_transport_windows;
+#[cfg(not(windows))]
+mod console_transport_stub;
+
+// ═══════════════ SshTransport Implementation ═══════════════
+mod ssh_types;
+mod ssh_handler;
+mod ssh_transport;
+
+pub use ssh_types::{SshAuth, SshError};
+pub use ssh_transport::SshTransport;
+
+// ── Tests ────────────────────────────────────────────────────────────
+#[cfg(test)]
+mod tests {
+    use super::error::TransportError;
+    use super::trait_def::Transport;
+    use super::{ConsoleConfig, ConsoleShell, ConsoleTransport};
+
+    /// Test: ConsoleConfig builds with correct default values.
+    #[test]
+    fn test_console_config_defaults() {
+        let cfg = ConsoleConfig::default();
+        assert_eq!(cfg.shell, ConsoleShell::Cmd);
+        assert_eq!(cfg.initial_cols, 120);
+        assert_eq!(cfg.initial_rows, 40);
+        assert!(cfg.codepage.is_none());
+    }
+
+    /// Test: ConsoleShell enum → executable name mapping.
+    #[test]
+    fn test_console_shell_executable() {
+        let cmd = ConsoleShell::Cmd;
+        assert_eq!(cmd.executable(), "cmd.exe");
+        assert_eq!(cmd.name(), "cmd.exe");
+
+        let ps = ConsoleShell::PowerShell;
+        assert_eq!(ps.executable(), "powershell.exe");
+        assert_eq!(ps.name(), "powershell.exe");
+
+        let custom = ConsoleShell::Custom("pwsh --nologo".into());
+        assert_eq!(custom.executable(), "pwsh --nologo");
+        assert_eq!(custom.name(), "pwsh --nologo");
+    }
+
+    /// Test: ConsoleTransport can be boxed as dyn Transport (type-level validation).
+    #[test]
+    fn test_trait_object_holds() {
+        let cfg = ConsoleConfig::default();
+        let _ct: Box<dyn Transport> = Box::new(ConsoleTransport::new(cfg));
+        let sz: usize = std::mem::size_of::<Box<dyn Transport>>();
+        assert_eq!(sz, 16); // data ptr + vtable ptr on 64-bit
+    }
+
+    /// Test: On non-Windows platforms, connect() returns an error.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn test_connect_fails_on_non_windows() {
+        let cfg = ConsoleConfig::default();
+        let mut ct = ConsoleTransport::new(cfg);
+        let result = ct.connect().await;
+        assert!(result.is_err());
+        match result {
+            Err(TransportError::Io(msg)) => {
+                assert_eq!(msg, "ConPTY only supported on Windows");
+            }
+            other => panic!("Expected Io error, got: {other:?}"),
+        }
+    }
+
+    /// Test: send() fails when not connected (stub).
+    #[tokio::test]
+    async fn test_send_fails_when_not_connected() {
+        let cfg = ConsoleConfig::default();
+        let mut ct = ConsoleTransport::new(cfg);
+        let result = ct.send(b"hello").await;
+        assert!(result.is_err());
+        match result {
+            Err(TransportError::NotConnected) => {}
+            other => panic!("Expected NotConnected, got: {other:?}"),
+        }
+    }
+
+    /// Test: ConsoleShell debug formatting.
+    #[test]
+    fn test_console_shell_debug() {
+        let cmd = ConsoleShell::Cmd;
+        assert!(format!("{cmd:?}").contains("Cmd"));
+
+        let ps = ConsoleShell::PowerShell;
+        assert!(format!("{ps:?}").contains("PowerShell"));
+
+        let custom = ConsoleShell::Custom("my-shell".into());
+        assert!(format!("{custom:?}").contains("Custom"));
+    }
+
+    /// Test: resize returns error when not connected (stub).
+    #[test]
+    fn test_resize_returns_error_stub() {
+        let cfg = ConsoleConfig::default();
+        let mut ct = ConsoleTransport::new(cfg);
+        let result = ct.resize(80, 24);
+        assert!(result.is_err());
+        match result {
+            Err(TransportError::Io(msg)) => {
+                assert_eq!(msg, "ConPTY only supported on Windows");
+            }
+            other => panic!("Expected Io error from resize stub, got: {other:?}"),
         }
     }
 }
@@ -423,3 +571,10 @@ pub use error::{TransportError, TransportResult};
 pub use serial::{SerialConfig, SerialDataBits, SerialFlowControl, SerialParity, SerialStopBits};
 pub use serial_transport::{available_ports, SerialTransport};
 pub use trait_def::{Transport, TransportEvent};
+
+// Console types (always available; real implementation on Windows, stub elsewhere).
+// Console type re-export from conditional module (real on Windows, stub elsewhere).
+#[cfg(windows)]
+pub use console_transport_windows::ConsoleTransport;
+#[cfg(not(windows))]
+pub use console_transport_stub::ConsoleTransport;
