@@ -23,6 +23,13 @@ UART → Console(ConPTY) → SSH → Macro/Session UI
 | Phase 6 | horn-transport (SSH known_hosts 主機金鑰驗證 + TOFU) | ✅ 完成 | native build/test workspace 73/73 pass(新增9個測試) + cross-compile 0 errors,無新增 warning | 7dd509e |
 | Phase 7 | horn-transport + horn-app(HostKeyUnknown 事件串接到 UI,取代 TOFU 環境變數 stub) | ✅ 完成 | native build/test workspace 75/75 pass + cross-compile 0 errors,無新增 warning | 見下方 commit |
 | Phase 8 | horn-terminal(xterm-256color: 256色/truecolor SGR、bold/underline/reverse、alt screen、bracketed paste、mouse report mode、DECSCUSR)+ horn-app 渲染對接 | ✅ 完成 | native build/test workspace 79/79 pass + cross-compile(x86_64-pc-windows-gnu)0 errors,無新增 warning | 見下方 commit |
+| Phase 9 | 綠色軟體/靜態連結最終驗證(release 單一 exe、DLL 依賴檢查、Registry 使用檢查) | ✅ 完成 | release exe 38MB,僅依賴系統內建 DLL(無 MinGW runtime),程式碼內無 Registry API 呼叫 | 80720be(本次驗證無程式碼變更,僅文件) |
+
+## Phase 9 任務細節(綠色軟體/靜態連結驗證)✅ 完成
+- 指令:`RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target x86_64-pc-windows-gnu --package horn-app`,產出 `target/x86_64-pc-windows-gnu/release/horn.exe`(38,107,740 bytes,單一檔案)。
+- `objdump -p` 檢查 DLL imports:僅系統內建 DLL(ADVAPI32/KERNEL32/USER32/GDI32/SHELL32/ws2_32/crypt32/dwmapi/opengl32 等 Windows 10+ 內建元件),**無** `libgcc_s_seh-1.dll`/`libstdc++-6.dll`/`libwinpthread-1.dll` 等 MinGW runtime DLL 依賴 → 確認 `crt-static` 靜態連結成功,符合「免安裝、單一 exe」綠色軟體要求。
+- 全專案原始碼 grep `winreg|HKEY_|RegOpenKey|RegSetValue`:0 筆匹配,確認未寫入 Windows Registry(DPAPI 密碼加密走 `CryptProtectData`/`CryptUnprotectData`,非 Registry API)。
+- TRD v0.3 全部驗收項目(Phase 0~9)至此皆已完成並驗證;後續僅剩需要實機 Windows 環境才能執行的項目(`vttest` 互動式逐項測試、125%/150%/200% 實機高 DPI 截圖比對),留待取得 Windows 測試機後執行,非 macOS 開發機可驗證範圍。
 
 ## Phase 8 任務細節(xterm-256color 相容性 + 高 DPI)✅ 完成
 - `horn-terminal::Cell` 新增 `bold`/`underline`/`reverse` 欄位;`ScreenBuffer` 新增對應 `default_bold/underline/reverse` 狀態與 `set_bold/set_underline/set_reverse`。
