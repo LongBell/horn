@@ -15,12 +15,12 @@ UART → Console(ConPTY) → SSH → Macro/Session UI
 | Phase 1a | horn-transport (UART) | ✅ 完成 | 4/4 tests pass | baseline |
 | Phase 1b | horn-terminal (AnsiParser/ScreenBuffer) | ✅ 完成 | 20/20 tests pass | baseline |
 | Phase 2 | horn-console (ConPTY) | ✅ 完成(本地模型出初稿,但 cross-compile 42 錯誤;架構師直接重寫 console_transport_windows.rs 修正) | native build/test 7/7 pass + workspace build pass + cross-compile 0 errors | 見下方 commit |
-| Phase 3 | SSH transport | ⬜ 未開始 | - | - |
+| Phase 3 | horn-transport (SshTransport / russh) | ✅ 完成(本地模型初稿型別不符實際 russh 0.65 API 且未註冊模組;架構師重新核對 API 並重寫 ssh_handler.rs/ssh_transport.rs 修正) | native build/test 15/15 pass(含5個SSH新測試) + workspace build pass + cross-compile 0 errors(需 brew install nasm) | 3b158bf |
 | Phase 4 | Macro / Session UI | ⬜ 未開始 | - | - |
 
-## 當前任務細節(Phase 2 — horn-console)✅ 已完成
-- 詳細過程、問題與修正見 `docs/phase1-console-report.md`
-- 下一步:Phase 3 — SSH transport
+## 當前任務細節(Phase 3 — SSH Transport)✅ 已完成
+- 詳細過程、問題與修正見 `docs/phase3-ssh-report.md`
+- 下一步:Phase 4 — Macro / Session UI(或先補 Phase 3 待辦:真實 SSH 伺服器整合測試、known_hosts、DPAPI 密碼儲存)
 
 ## 斷電後接續指令
 重開機、重新啟動 Hermes 後,直接對我說:
