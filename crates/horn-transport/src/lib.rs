@@ -61,6 +61,26 @@ mod trait_def {
         fn disconnect(&mut self);
     }
 
+    /// One-shot responder for an interactive `HostKeyUnknown` prompt.
+    ///
+    /// The UI layer calls `.respond(true)` to trust the key (and persist it
+    /// to known_hosts) or `.respond(false)` to reject the connection.
+    /// Dropping it without responding is treated as a rejection.
+    pub struct HostKeyResponder(pub(crate) tokio::sync::oneshot::Sender<bool>);
+
+    impl HostKeyResponder {
+        /// Resolve the pending decision. `accept = true` trusts the key.
+        pub fn respond(self, accept: bool) {
+            let _ = self.0.send(accept);
+        }
+    }
+
+    impl std::fmt::Debug for HostKeyResponder {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("HostKeyResponder(..)")
+        }
+    }
+
     /// Event pushed through the receiver channel.
     #[derive(Debug)]
     pub enum TransportEvent {
@@ -70,10 +90,19 @@ mod trait_def {
         StatusChanged(ConnectionStatus),
         /// Non-fatal error or diagnostic message.
         Error(String),
-        /// SSH host key seen for the first time (TOFU) — informational;
-        /// the connection outcome (accepted/rejected) follows separately
-        /// via `StatusChanged`/`Error`.
-        HostKeyUnknown { host: String, port: u16, fingerprint: String },
+        /// SSH host key seen for the first time (TOFU).
+        ///
+        /// `respond` is `Some(..)` when a human decision is required (no
+        /// `HORN_SSH_TOFU_ACCEPT` auto-accept in effect) — the UI must call
+        /// `.respond(true/false)` on it, or the connection is rejected once
+        /// the responder is dropped. `respond` is `None` when the key was
+        /// already auto-trusted; this variant is then purely informational.
+        HostKeyUnknown {
+            host: String,
+            port: u16,
+            fingerprint: String,
+            respond: Option<HostKeyResponder>,
+        },
     }
 }
 
@@ -576,7 +605,7 @@ pub use connection_status::ConnectionStatus;
 pub use error::{TransportError, TransportResult};
 pub use serial::{SerialConfig, SerialDataBits, SerialFlowControl, SerialParity, SerialStopBits};
 pub use serial_transport::{available_ports, SerialTransport};
-pub use trait_def::{Transport, TransportEvent};
+pub use trait_def::{HostKeyResponder, Transport, TransportEvent};
 
 // Console types (always available; real implementation on Windows, stub elsewhere).
 // Console type re-export from conditional module (real on Windows, stub elsewhere).

@@ -3,8 +3,8 @@
 use eframe::egui;
 use horn_terminal::{AnsiParser, Color as TColor};
 use horn_transport::{
-    ConnectionStatus, ConsoleConfig, ConsoleTransport, SshAuth, SshTransport, SerialConfig,
-    SerialTransport, Transport, TransportEvent,
+    ConnectionStatus, ConsoleConfig, ConsoleTransport, HostKeyResponder, SshAuth, SshTransport,
+    SerialConfig, SerialTransport, Transport, TransportEvent,
 };
 use horn_core::{ConnectionKind, SecureStoreError, SessionProfile, unprotect_secret};
 use parking_lot::Mutex;
@@ -38,6 +38,16 @@ enum Tab {
     Macros,
 }
 
+/// A pending SSH TOFU host-key decision awaiting a human response from the UI.
+struct PendingHostKeyPrompt {
+    host: String,
+    port: u16,
+    fingerprint: String,
+    /// `None` means the key was already auto-trusted (informational only);
+    /// `Some` means the UI must call `.respond(true/false)` on it.
+    responder: Option<HostKeyResponder>,
+}
+
 /// Bridges tokio-async Transport events into the egui UI thread.
 struct TerminalState {
     parser: Arc<Mutex<AnsiParser>>,
@@ -45,16 +55,28 @@ struct TerminalState {
     status: Arc<Mutex<ConnectionStatus>>,
     repaint_rx: std_mpsc::Receiver<()>,
     rt: tokio::runtime::Runtime,
+    /// Pending interactive SSH host-key prompt, if any (set by the pump task).
+    host_key_prompt: Arc<Mutex<Option<PendingHostKeyPrompt>>>,
+    /// Last informational/error message surfaced from a Transport (shown as a toast).
+    last_message: Arc<Mutex<Option<String>>>,
 }
 
 impl TerminalState {
     fn new() -> Self {
         let parser = Arc::new(Mutex::new(AnsiParser::new(24, 80)));
         let (repaint_tx, repaint_rx) = std_mpsc::channel::<()>();
+        let host_key_prompt = Arc::new(Mutex::new(None));
+        let last_message = Arc::new(Mutex::new(None));
 
         // Spawn the background transport pump before boxing.
         let mut transport = ConsoleTransport::new(ConsoleConfig::default());
-        Self::spawn_pump(parser.clone(), transport.take_receiver(), repaint_tx);
+        Self::spawn_pump(
+            parser.clone(),
+            transport.take_receiver(),
+            repaint_tx,
+            host_key_prompt.clone(),
+            last_message.clone(),
+        );
 
         let status = Arc::new(Mutex::new(ConnectionStatus::Disconnected));
 
@@ -66,6 +88,8 @@ impl TerminalState {
             status,
             repaint_rx,
             rt,
+            host_key_prompt,
+            last_message,
         }
     }
 
@@ -74,14 +98,39 @@ impl TerminalState {
         parser: Arc<Mutex<AnsiParser>>,
         receiver: Option<tokio::sync::mpsc::Receiver<TransportEvent>>,
         repaint_tx: std_mpsc::Sender<()>,
+        host_key_prompt: Arc<Mutex<Option<PendingHostKeyPrompt>>>,
+        last_message: Arc<Mutex<Option<String>>>,
     ) {
         if let Some(mut receiver) = receiver {
             tokio::spawn(async move {
                 while let Some(event) = receiver.recv().await {
-                    if let TransportEvent::Data(bytes) = event {
-                        parser.lock().feed(&bytes);
-                        let _ = repaint_tx.send(());
+                    match event {
+                        TransportEvent::Data(bytes) => {
+                            parser.lock().feed(&bytes);
+                        }
+                        TransportEvent::Error(msg) => {
+                            *last_message.lock() = Some(msg);
+                        }
+                        TransportEvent::StatusChanged(_) => {}
+                        TransportEvent::HostKeyUnknown { host, port, fingerprint, respond } => {
+                            match respond {
+                                Some(responder) => {
+                                    *host_key_prompt.lock() = Some(PendingHostKeyPrompt {
+                                        host,
+                                        port,
+                                        fingerprint,
+                                        responder: Some(responder),
+                                    });
+                                }
+                                None => {
+                                    *last_message.lock() = Some(format!(
+                                        "已自動信任 {host}:{port} 的主機金鑰 (TOFU, fingerprint {fingerprint})"
+                                    ));
+                                }
+                            }
+                        }
                     }
+                    let _ = repaint_tx.send(());
                 }
             });
         }
@@ -173,6 +222,8 @@ impl TerminalState {
             self.parser.clone(),
             new_transport.take_receiver(),
             self.repaint_tx_fresh(),
+            self.host_key_prompt.clone(),
+            self.last_message.clone(),
         );
         self.transport = Some(new_transport);
 
@@ -298,7 +349,59 @@ impl HornApp {
                     }
                 }
             }
+
+            if let Some(msg) = self.terminal.last_message.lock().as_deref() {
+                ui.separator();
+                ui.label(msg);
+            }
         });
+    }
+
+    /// Modal dialog for an interactive SSH TOFU host-key decision. Blocks
+    /// interaction with the rest of the UI until the user accepts or
+    /// rejects the unknown host key.
+    fn render_host_key_dialog(&mut self, ctx: &egui::Context) {
+        let prompt_info = {
+            let guard = self.terminal.host_key_prompt.lock();
+            guard
+                .as_ref()
+                .map(|p| (p.host.clone(), p.port, p.fingerprint.clone()))
+        };
+        let Some((host, port, fingerprint)) = prompt_info else {
+            return;
+        };
+
+        let mut decision: Option<bool> = None;
+        egui::Window::new("未知的主機金鑰 / Unknown Host Key")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(format!("主機 / Host: {host}:{port}"));
+                ui.label("此主機尚未被信任，第一次連線 (TOFU)。");
+                ui.label("This host has not been trusted before (Trust On First Use).");
+                ui.separator();
+                ui.label("Fingerprint:");
+                ui.monospace(&fingerprint);
+                ui.separator();
+                ui.label("請核對此 fingerprint 是否與伺服器管理員提供的一致。");
+                ui.horizontal(|ui| {
+                    if ui.button("信任並連線 / Trust & Connect").clicked() {
+                        decision = Some(true);
+                    }
+                    if ui.button("拒絕 / Reject").clicked() {
+                        decision = Some(false);
+                    }
+                });
+            });
+
+        if let Some(accept) = decision {
+            if let Some(mut pending) = self.terminal.host_key_prompt.lock().take() {
+                if let Some(responder) = pending.responder.take() {
+                    responder.respond(accept);
+                }
+            }
+        }
     }
 
     fn handle_keyboard_input(&mut self, ctx: &egui::Context) {
@@ -389,6 +492,9 @@ impl eframe::App for HornApp {
         if self.tab == Tab::Terminal {
             self.handle_keyboard_input(ctx);
         }
+
+        // Interactive SSH TOFU prompt takes priority over tab content.
+        self.render_host_key_dialog(ctx);
 
         match self.tab {
             Tab::Terminal => {

@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, Mutex};
 
 use super::connection_status::ConnectionStatus;
 use super::ssh_known_hosts::KnownHostsStore;
-use super::trait_def::TransportEvent;
+use super::trait_def::{HostKeyResponder, TransportEvent};
 
 // ============================================================
 // SshHandler — russh client::Handler trait 實作
@@ -65,9 +65,12 @@ impl russh::client::Handler for SshHandler {
     // Known-hosts / TOFU（Trust On First Use）驗證：
     // - 已信任且 fingerprint 相符 → 接受。
     // - 已信任但 fingerprint 不符 → 一律拒絕（可能 MITM），回報 Error。
-    // - 尚未信任 → 回報 HostKeyUnknown；若環境變數
-    //   `HORN_SSH_TOFU_ACCEPT=1` 則自動信任並寫入 known_hosts，
-    //   否則拒絕連線並回報 Error。
+    // - 尚未信任 → 回報 HostKeyUnknown：
+    //   - 若環境變數 `HORN_SSH_TOFU_ACCEPT=1`，自動信任並寫入
+    //     known_hosts，`respond` 欄位為 `None`（純通知）。
+    //   - 否則附帶 `respond: Some(HostKeyResponder)`，等待 UI 層呼叫
+    //     `.respond(true/false)` 決定是否信任（最長等待 60 秒；逾時或
+    //     responder 被丟棄視為拒絕）。
     async fn check_server_key(
         &mut self,
         server_public_key: &russh::keys::PublicKeyOrCertificate,
@@ -96,17 +99,48 @@ impl russh::client::Handler for SshHandler {
         }
 
         // TOFU: 第一次見到此主機的金鑰。
+        let auto_accept = std::env::var("HORN_SSH_TOFU_ACCEPT").map(|v| v == "1").unwrap_or(false);
+
+        if auto_accept {
+            let _ = self
+                .event_tx
+                .send(TransportEvent::HostKeyUnknown {
+                    host: host.clone(),
+                    port,
+                    fingerprint: fingerprint.clone(),
+                    respond: None,
+                })
+                .await;
+            let mut store = self.known_hosts.lock().await;
+            if let Err(e) = store.trust(&host, port, &algorithm, &fingerprint) {
+                let _ = self
+                    .event_tx
+                    .send(TransportEvent::Error(format!(
+                        "failed to persist known_hosts entry for {host}:{port}: {e}"
+                    )))
+                    .await;
+            }
+            return Ok(true);
+        }
+
+        // 互動模式：等待 UI 層的信任決定。
+        let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
         let _ = self
             .event_tx
             .send(TransportEvent::HostKeyUnknown {
                 host: host.clone(),
                 port,
                 fingerprint: fingerprint.clone(),
+                respond: Some(HostKeyResponder(tx)),
             })
             .await;
 
-        let auto_accept = std::env::var("HORN_SSH_TOFU_ACCEPT").map(|v| v == "1").unwrap_or(false);
-        if auto_accept {
+        let accepted = matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(60), rx).await,
+            Ok(Ok(true))
+        );
+
+        if accepted {
             let mut store = self.known_hosts.lock().await;
             if let Err(e) = store.trust(&host, port, &algorithm, &fingerprint) {
                 let _ = self
@@ -121,7 +155,7 @@ impl russh::client::Handler for SshHandler {
             let _ = self
                 .event_tx
                 .send(TransportEvent::Error(format!(
-                    "unknown SSH host key for {host}:{port} (fingerprint {fingerprint}) — connection rejected (set HORN_SSH_TOFU_ACCEPT=1 to trust)"
+                    "unknown SSH host key for {host}:{port} (fingerprint {fingerprint}) — connection rejected by user (or no response)"
                 )))
                 .await;
             Ok(false)
@@ -240,7 +274,7 @@ mod tests {
     static TOFU_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[tokio::test]
-    async fn test_tofu_mode_unknown_host_rejects_without_env() {
+    async fn test_tofu_interactive_user_rejects_prompt() {
         let _guard = TOFU_ENV_LOCK.lock().unwrap();
         std::env::remove_var("HORN_SSH_TOFU_ACCEPT");
         let path = std::env::temp_dir().join(format!("horn_ssh_handler_tofu_reject_{}.json", std::process::id()));
@@ -248,15 +282,73 @@ mod tests {
         let store = KnownHostsStore::load(&path);
 
         let (mut handler, mut event_rx, _data_rx) = make_handler("unknown.example", 22, store);
+        let known_hosts = handler.known_hosts.clone();
         let test_key = test_ed25519_pubkey_or_cert();
-        let ok = handler.check_server_key(&test_key).await.unwrap();
+
+        let check = tokio::spawn(async move { handler.check_server_key(&test_key).await });
+
+        // First event carries a responder — the UI explicitly rejects.
+        let first = event_rx.recv().await.expect("expected HostKeyUnknown event");
+        match first {
+            TransportEvent::HostKeyUnknown { respond: Some(responder), .. } => responder.respond(false),
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let ok = check.await.unwrap().unwrap();
         assert!(!ok);
 
-        // First event is HostKeyUnknown, second is the rejection Error.
-        let first = event_rx.try_recv().expect("expected HostKeyUnknown event");
-        assert!(matches!(first, TransportEvent::HostKeyUnknown { .. }));
-        let second = event_rx.try_recv().expect("expected rejection Error event");
+        let second = event_rx.recv().await.expect("expected rejection Error event");
         assert!(matches!(second, TransportEvent::Error(_)));
+        assert!(known_hosts.lock().await.lookup("unknown.example", 22).is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_tofu_interactive_user_accepts_prompt() {
+        let _guard = TOFU_ENV_LOCK.lock().unwrap();
+        std::env::remove_var("HORN_SSH_TOFU_ACCEPT");
+        let path = std::env::temp_dir().join(format!("horn_ssh_handler_tofu_interactive_accept_{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = KnownHostsStore::load(&path);
+
+        let (mut handler, mut event_rx, _data_rx) = make_handler("interactive.example", 22, store);
+        let known_hosts = handler.known_hosts.clone();
+        let test_key = test_ed25519_pubkey_or_cert();
+
+        let check = tokio::spawn(async move { handler.check_server_key(&test_key).await });
+
+        let first = event_rx.recv().await.expect("expected HostKeyUnknown event");
+        match first {
+            TransportEvent::HostKeyUnknown { respond: Some(responder), .. } => responder.respond(true),
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let ok = check.await.unwrap().unwrap();
+        assert!(ok);
+        assert!(known_hosts.lock().await.lookup("interactive.example", 22).is_some());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_tofu_interactive_dropped_responder_rejects() {
+        let _guard = TOFU_ENV_LOCK.lock().unwrap();
+        std::env::remove_var("HORN_SSH_TOFU_ACCEPT");
+        let path = std::env::temp_dir().join(format!("horn_ssh_handler_tofu_drop_{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = KnownHostsStore::load(&path);
+
+        let (mut handler, mut event_rx, _data_rx) = make_handler("abandoned.example", 22, store);
+        let test_key = test_ed25519_pubkey_or_cert();
+
+        let check = tokio::spawn(async move { handler.check_server_key(&test_key).await });
+
+        // Receive the event and drop the responder without calling .respond(..) —
+        // this must resolve immediately (oneshot sender dropped), not wait 60s.
+        let first = event_rx.recv().await.expect("expected HostKeyUnknown event");
+        drop(first);
+
+        let ok = check.await.unwrap().unwrap();
+        assert!(!ok);
         let _ = std::fs::remove_file(&path);
     }
 

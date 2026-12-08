@@ -21,6 +21,16 @@ UART → Console(ConPTY) → SSH → Macro/Session UI
 | Phase 5 | horn-app (SessionManager 真實連線 + MacroPanel 真實發送) | ✅ 完成 | cargo check/build 0 errors + workspace 64/64 pass + cross-compile 0 errors | 4676964 |
 | Phase 5 清理 | horn-app dead_code 警告清除(移除未用的舊 `connect()` 方法) | ✅ 完成 | cargo check --package horn-app 0 warnings(殘留 horn-terminal/horn-transport 既存 dead_code,非本次範圍) | ab775a3 |
 | Phase 6 | horn-transport (SSH known_hosts 主機金鑰驗證 + TOFU) | ✅ 完成 | native build/test workspace 73/73 pass(新增9個測試) + cross-compile 0 errors,無新增 warning | 7dd509e |
+| Phase 7 | horn-transport + horn-app(HostKeyUnknown 事件串接到 UI,取代 TOFU 環境變數 stub) | ✅ 完成 | native build/test workspace 75/75 pass + cross-compile 0 errors,無新增 warning | 見下方 commit |
+
+## Phase 7 任務細節(HostKeyUnknown → UI 互動對話框)✅ 完成
+- `TransportEvent::HostKeyUnknown` 新增 `respond: Option<HostKeyResponder>` 欄位。`HostKeyResponder` 包裝 `tokio::sync::oneshot::Sender<bool>`,UI 呼叫 `.respond(true/false)` 決定是否信任;手動實作 `Debug`(oneshot Sender 無 Debug)。
+- `SshHandler::check_server_key`:未知主機時,若 `HORN_SSH_TOFU_ACCEPT=1` 仍自動信任(`respond: None`,純通知);否則建立 oneshot channel,送出 `respond: Some(..)` 事件並以 `tokio::time::timeout(60s)` 等待 UI 決定——responder 被丟棄(未呼叫)視為拒絕,無需真的等滿 60 秒(oneshot recv 在 sender drop 時立即回傳 Err)。
+- `horn-app::TerminalState` 新增 `host_key_prompt: Arc<Mutex<Option<PendingHostKeyPrompt>>>` 與 `last_message: Arc<Mutex<Option<String>>>` 共享狀態;`spawn_pump` 收到 `HostKeyUnknown` 時,`respond: Some(..)` 存入待決對話框狀態,`respond: None`(自動信任)則寫入 toast 訊息。
+- `HornApp::render_host_key_dialog`:置中 modal `egui::Window`(中英雙語),顯示 host:port 與 fingerprint,「信任並連線/拒絕」按鈕呼叫 `responder.respond(bool)` 並清空待決狀態;每幀在 tab 內容渲染前呼叫,確保對話框優先顯示並阻擋其他互動的視覺焦點。
+- 測試更新:`test_tofu_mode_unknown_host_rejects_without_env` 改寫為三個情境 ── `test_tofu_interactive_user_rejects_prompt`(明確呼叫 `.respond(false)`)、`test_tofu_interactive_user_accepts_prompt`(呼叫 `.respond(true)` 並確認寫入 known_hosts)、`test_tofu_interactive_dropped_responder_rejects`(responder 被丟棄即視為拒絕,驗證不需等待逾時)。
+- 驗證:`cargo test --package horn-transport` 26/26、`cargo test --workspace` 75/75、`cargo build --package horn-app` 0 錯誤 0 新增警告、Windows cross-compile(`x86_64-pc-windows-gnu` release)0 錯誤 0 新增警告。
+- 下一步建議:TRD 其餘驗收項目 ── xterm-256color (`vttest`) 逐項相容性驗證、125%/150% 高 DPI 縮放測試、綠色打包/靜態連結最終驗證。
 
 ## Phase 6 任務細節(SSH known_hosts + TOFU)✅ 完成
 - 新增 `ssh_known_hosts.rs`:自訂 JSON 格式(host/port/algorithm/SHA256 fingerprint),儲存於相對 exe 路徑 `./config/known_hosts.json`,不依賴系統 `~/.ssh/known_hosts`(符合 TRD 綠色軟體原則)。
