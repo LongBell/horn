@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, Mutex};
 
 use super::connection_status::ConnectionStatus;
 use super::error::{TransportError, TransportResult};
+use super::ssh_known_hosts::{default_known_hosts_path, KnownHostsStore};
 use super::trait_def::{Transport, TransportEvent};
 use crate::ssh_handler::{SshHandler, State};
 use crate::ssh_types::SshAuth;
@@ -64,9 +65,13 @@ impl SshTransport {
 
         // Handler 內部收到的資料透過這個 channel 轉送。
         let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(1024);
+        let known_hosts = Arc::new(Mutex::new(KnownHostsStore::load(default_known_hosts_path())));
         let handler = SshHandler {
             state: Arc::new(State { data_tx }),
             event_tx: event_tx.clone(),
+            host: host.clone(),
+            port,
+            known_hosts,
         };
 
         let client_config = Arc::new(russh::client::Config {

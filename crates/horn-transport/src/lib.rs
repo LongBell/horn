@@ -70,6 +70,10 @@ mod trait_def {
         StatusChanged(ConnectionStatus),
         /// Non-fatal error or diagnostic message.
         Error(String),
+        /// SSH host key seen for the first time (TOFU) — informational;
+        /// the connection outcome (accepted/rejected) follows separately
+        /// via `StatusChanged`/`Error`.
+        HostKeyUnknown { host: String, port: u16, fingerprint: String },
     }
 }
 
@@ -456,10 +460,12 @@ mod console_transport_windows;
 mod console_transport_stub;
 
 // ═══════════════ SshTransport Implementation ═══════════════
+mod ssh_known_hosts;
 mod ssh_types;
 mod ssh_handler;
 mod ssh_transport;
 
+pub use ssh_known_hosts::{default_known_hosts_path, KnownHostEntry, KnownHostsStore};
 pub use ssh_types::{SshAuth, SshError};
 pub use ssh_transport::SshTransport;
 
