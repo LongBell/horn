@@ -20,6 +20,15 @@ UART → Console(ConPTY) → SSH → Macro/Session UI
 | Phase 4 UI | horn-app (Terminal 畫面 + SessionPanel + MacroPanel) | ✅ 完成 | cargo check/build --package horn-app 0 errors + cargo test --workspace 64/64 pass + cross-compile x86_64-pc-windows-gnu release 0 errors | b31358d |
 | Phase 5 | horn-app (SessionManager 真實連線 + MacroPanel 真實發送) | ✅ 完成 | cargo check/build 0 errors + workspace 64/64 pass + cross-compile 0 errors | 4676964 |
 | Phase 5 清理 | horn-app dead_code 警告清除(移除未用的舊 `connect()` 方法) | ✅ 完成 | cargo check --package horn-app 0 warnings(殘留 horn-terminal/horn-transport 既存 dead_code,非本次範圍) | ab775a3 |
+| Phase 6 | horn-transport (SSH known_hosts 主機金鑰驗證 + TOFU) | ✅ 完成 | native build/test workspace 73/73 pass(新增9個測試) + cross-compile 0 errors,無新增 warning | 7dd509e |
+
+## Phase 6 任務細節(SSH known_hosts + TOFU)✅ 完成
+- 新增 `ssh_known_hosts.rs`:自訂 JSON 格式(host/port/algorithm/SHA256 fingerprint),儲存於相對 exe 路徑 `./config/known_hosts.json`,不依賴系統 `~/.ssh/known_hosts`(符合 TRD 綠色軟體原則)。
+- `TransportEvent` 新增 `HostKeyUnknown { host, port, fingerprint }` 變體,供 UI 層於 TOFU 情境決策。
+- `SshHandler::check_server_key` 真實比對邏輯:已信任且 fingerprint 相符→接受;fingerprint 不符→一律拒絕並發送 MITM 警示 Error 事件;未知主機→依環境變數 `HORN_SSH_TOFU_ACCEPT=1` 決定自動接受並寫入 known_hosts,否則拒絕並發送 HostKeyUnknown + Error 事件。
+- 子 agent 初稿有 2 類編譯錯誤,架構師修正:`russh::keys::key::PublicKeyOrCertificate` 匯入路徑錯誤(russh 0.65 實際在 `russh::keys::PublicKeyOrCertificate`);測試輔助函式用 `Ed25519Keypair::from_seed`+`.to_bytes()` 建構測試金鑰但該 API 不存在,改為直接用 `Ed25519PublicKey([u8;32])` tuple struct 建構固定測試資料。另外兩個 TOFU 測試並行執行時會互相干擾環境變數(flaky),加入 `static TOFU_ENV_LOCK: Mutex<()>` 序列化。
+- 驗證:`cargo test --package horn-transport` 24/24(含新增9個 Phase 6 測試)、`cargo test --workspace` 73/73、`cargo build --package horn-app` 0 錯誤 0 新增警告、Windows cross-compile 0 錯誤。已 commit `7dd509e`。
+- 下一步:TRD 其餘驗收項目(高 DPI 測試、xterm-256color 相容性驗證等)、HostKeyUnknown 事件串接到 UI 層實際彈窗詢問使用者。
 
 ## 當前任務細節(Phase 4 — Macro 引擎 + Session/DPAPI)✅ 基礎完成
 - `horn-macro`:新 crate,定義 `MacroType`{Text/Hex/Sequence}、`SequenceStep`、變數替換(`${timestamp}`/`${date}`/`${counter}`)、MacroStore 載入/儲存。子 agent 初稿 JSON 序列化測試斷言與 pretty-print 格式不符(多了空白)→ 架構師修正斷言字串,9/9 測試通過。
