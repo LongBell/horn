@@ -91,7 +91,7 @@ pub struct SessionProfile {
 /// In-memory store backed by a JSON file on disk.
 #[derive(Debug, Default)]
 pub struct SessionStore {
-    sessions: Vec<SessionProfile>,
+    pub sessions: Vec<SessionProfile>,
 }
 
 impl SessionStore {
