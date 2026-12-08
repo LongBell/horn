@@ -15,6 +15,8 @@ pub struct MacroPanelState {
     store_path: PathBuf,
     pub selected_id: Option<String>,
     pub last_triggered: Option<String>,
+    /// Pending payload to send via terminal on next update cycle.
+    pub pending_payload: Option<Vec<(Vec<u8>, u64)>>,
     // Add-text-macro dialog (modal area).
     pub show_add_dialog: bool,
     new_macro_name: String,
@@ -36,6 +38,7 @@ impl MacroPanelState {
             store_path,
             selected_id: None,
             last_triggered: None,
+            pending_payload: None,
             show_add_dialog: false,
             new_macro_name: String::new(),
             new_macro_content: String::new(),
@@ -60,6 +63,29 @@ impl MacroPanelState {
     pub fn reset_add_form(&mut self) {
         self.new_macro_name.clear();
         self.new_macro_content.clear();
+    }
+
+    /// Convert a macro into a list of (bytes, delay_ms) pairs.
+    /// Text/Hex → single entry with delay=0 (appends line_ending if present).
+    /// Sequence → one entry per step with its specified delay_ms between steps.
+    pub fn macro_to_payload(m: &Macro) -> Vec<(Vec<u8>, u64)> {
+        match &m.data {
+            MacroType::Text(td) => {
+                let mut bytes = td.content.as_bytes().to_vec();
+                if let Some(le) = &m.line_ending {
+                    bytes.extend_from_slice(le.as_bytes());
+                }
+                vec![(bytes, 0)]
+            }
+            MacroType::Hex(hd) => {
+                vec![(hd.hex_content.clone(), 0)]
+            }
+            MacroType::Sequence { steps } => {
+                steps.iter()
+                    .map(|s| (s.send.as_bytes().to_vec(), s.delay_ms))
+                    .collect()
+            }
+        }
     }
 
     // ── Public UI methods ─────────────────────
@@ -178,7 +204,7 @@ impl MacroPanelState {
         ui.separator();
         if ui.add(egui::Button::new("\u{25B6} Trigger").min_size([160.0, 32.0].into())).clicked() {
             self.last_triggered = Some(m.id.clone());
-            eprintln!("horn-app: macro triggered — id={} name={}", m.id, m.name);
+            self.pending_payload = Some(Self::macro_to_payload(m));
         }
     }
 

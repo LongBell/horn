@@ -2,7 +2,11 @@
 
 use eframe::egui;
 use horn_terminal::{AnsiParser, Color as TColor};
-use horn_transport::{ConnectionStatus, ConsoleConfig, ConsoleTransport, Transport, TransportEvent};
+use horn_transport::{
+    ConnectionStatus, ConsoleConfig, ConsoleTransport, SshAuth, SshTransport, SerialConfig,
+    SerialTransport, Transport, TransportEvent,
+};
+use horn_core::{ConnectionKind, SecureStoreError, SessionProfile, unprotect_secret};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
@@ -37,7 +41,7 @@ enum Tab {
 /// Bridges tokio-async Transport events into the egui UI thread.
 struct TerminalState {
     parser: Arc<Mutex<AnsiParser>>,
-    transport: ConsoleTransport,
+    transport: Option<Box<dyn Transport>>,
     status: Arc<Mutex<ConnectionStatus>>,
     repaint_rx: std_mpsc::Receiver<()>,
     rt: tokio::runtime::Runtime,
@@ -46,42 +50,64 @@ struct TerminalState {
 impl TerminalState {
     fn new() -> Self {
         let parser = Arc::new(Mutex::new(AnsiParser::new(24, 80)));
-        let mut transport = ConsoleTransport::new(ConsoleConfig::default());
-        let status = Arc::new(Mutex::new(ConnectionStatus::Disconnected));
         let (repaint_tx, repaint_rx) = std_mpsc::channel::<()>();
+
+        // Spawn the background transport pump before boxing.
+        let mut transport = ConsoleTransport::new(ConsoleConfig::default());
+        Self::spawn_pump(parser.clone(), transport.take_receiver(), repaint_tx);
+
+        let status = Arc::new(Mutex::new(ConnectionStatus::Disconnected));
 
         let rt = tokio::runtime::Runtime::new().expect("failed to start tokio runtime");
 
-        // Spawn the background task that pumps TransportEvents into the parser.
-        if let Some(mut receiver) = transport.take_receiver() {
-            let parser_bg = parser.clone();
-            rt.spawn(async move {
+        Self {
+            parser,
+            transport: Some(Box::new(transport)),
+            status,
+            repaint_rx,
+            rt,
+        }
+    }
+
+    /// Spawn the background task that pumps TransportEvents into the parser.
+    fn spawn_pump(
+        parser: Arc<Mutex<AnsiParser>>,
+        receiver: Option<tokio::sync::mpsc::Receiver<TransportEvent>>,
+        repaint_tx: std_mpsc::Sender<()>,
+    ) {
+        if let Some(mut receiver) = receiver {
+            tokio::spawn(async move {
                 while let Some(event) = receiver.recv().await {
                     if let TransportEvent::Data(bytes) = event {
-                        parser_bg.lock().feed(&bytes);
+                        parser.lock().feed(&bytes);
                         let _ = repaint_tx.send(());
                     }
                 }
             });
         }
-
-        Self { parser, transport, status, repaint_rx, rt }
     }
 
     fn connect(&mut self) {
         *self.status.lock() = ConnectionStatus::Connecting;
-        let result = self.rt.block_on(self.transport.connect());
-        *self.status.lock() = match result {
-            Ok(()) => ConnectionStatus::Connected,
-            Err(e) => {
-                eprintln!("horn-app: connect failed: {e}");
-                ConnectionStatus::Disconnected
+        match self.transport.as_mut() {
+            Some(t) => {
+                let result = self.rt.block_on(t.connect());
+                *self.status.lock() = match result {
+                    Ok(()) => ConnectionStatus::Connected,
+                    Err(e) => {
+                        eprintln!("horn-app: connect failed: {e}");
+                        ConnectionStatus::Disconnected
+                    }
+                };
             }
-        };
+            None => *self.status.lock() = ConnectionStatus::Disconnected,
+        }
     }
 
     fn disconnect(&mut self) {
-        self.transport.disconnect();
+        if let Some(t) = self.transport.as_mut() {
+            t.disconnect();
+        }
         *self.status.lock() = ConnectionStatus::Disconnected;
     }
 
@@ -89,10 +115,100 @@ impl TerminalState {
         if *self.status.lock() != ConnectionStatus::Connected {
             return;
         }
-        let _ = self.rt.block_on(self.transport.send(&bytes));
+        if let Some(t) = self.transport.as_mut() {
+            let _ = self.rt.block_on(t.send(&bytes));
+        }
     }
 
-    /// Drain any pending repaint pings (non-blocking). Returns true if any arrived.
+    /// Send a sequence of (bytes, delay_ms) with sleeps between them.
+    fn send_payload(&mut self, payload: Vec<(Vec<u8>, u64)>) {
+        if *self.status.lock() != ConnectionStatus::Connected {
+            return;
+        }
+        let Some(transport) = self.transport.as_mut() else {
+            return;
+        };
+        self.rt.block_on(async {
+            for (idx, (bytes, delay_ms)) in payload.iter().enumerate() {
+                if idx > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(*delay_ms)).await;
+                }
+                let _ = transport.send(bytes).await;
+            }
+        });
+    }
+
+    /// Replace the current transport with a new one derived from `profile`,
+    /// re-register the background pump, and connect.
+    fn rebind_and_connect(&mut self, profile: &SessionProfile) {
+        let prev = self.transport.take();
+        drop(prev); // drop old transport (disconnect + close channel)
+
+        *self.status.lock() = ConnectionStatus::Connecting;
+
+        let mut new_transport: Box<dyn Transport> = match profile.kind {
+            ConnectionKind::Console => {
+                let cfg = ConsoleConfig::default();
+                Box::new(ConsoleTransport::new(cfg))
+            }
+            ConnectionKind::Ssh => {
+                let host = profile.host.as_deref().unwrap_or("localhost");
+                let port = profile.port.unwrap_or(22);
+                let addr = format!("{host}:{port}");
+                let username = profile.username.as_deref().unwrap_or("root").to_string();
+                let password = match &profile.encrypted_password {
+                    Some(enc) => match unprotect_secret(enc) {
+                        Ok(pwd) => pwd,
+                        Err(SecureStoreError::DecryptionError(msg)) => {
+                            eprintln!("horn-app: decrypt failed: {msg}");
+                            String::new()
+                        }
+                        Err(e) => {
+                            eprintln!("horn-app: unprotect_secret error: {e}");
+                            String::new()
+                        }
+                    },
+                    None => String::new(),
+                };
+                let auth = SshAuth::Password { password };
+                Box::new(SshTransport::new(addr, username, auth))
+            }
+            ConnectionKind::Serial => {
+                let port_name = profile.com_port.as_deref().unwrap_or("COM1").to_string();
+                let baud_rate = profile.baud_rate.unwrap_or(115_200);
+                let cfg = SerialConfig {
+                    port_name,
+                    baud_rate,
+                    ..Default::default()
+                };
+                Box::new(SerialTransport::new(cfg))
+            }
+        };
+
+        // Spawn the new transport's pump task.
+        Self::spawn_pump(
+            self.parser.clone(),
+            new_transport.take_receiver(),
+            self.repaint_tx_fresh(),
+        );
+        self.transport = Some(new_transport);
+
+        // Now connect the new transport.
+        if let Some(t) = self.transport.as_mut() {
+            match self.rt.block_on(t.connect()) {
+                Ok(()) => *self.status.lock() = ConnectionStatus::Connected,
+                Err(e) => eprintln!("horn-app: connect failed: {e}"),
+            }
+        }
+    }
+
+    /// Create a fresh repaint channel pair; keeps the receiver on self.
+    fn repaint_tx_fresh(&mut self) -> std_mpsc::Sender<()> {
+        let (tx, rx) = std_mpsc::channel::<()>();
+        self.repaint_rx = rx;
+        tx
+    }
+
     fn drain_repaint_pings(&self) -> bool {
         let mut any = false;
         while self.repaint_rx.try_recv().is_ok() {
@@ -170,6 +286,8 @@ impl HornApp {
 
     fn render_connection_bar(&mut self, ui: &mut egui::Ui) {
         let status = *self.terminal.status.lock();
+        let selected_label = self.sessions.selected_id.as_deref().unwrap_or("(none)");
+
         ui.horizontal(|ui| {
             let label = match status {
                 ConnectionStatus::Disconnected => "Disconnected",
@@ -177,12 +295,25 @@ impl HornApp {
                 ConnectionStatus::Connected => "Connected",
             };
             ui.label(format!("Status: {label}"));
+            ui.separator();
+            ui.label(format!("Profile: {selected_label}"));
+
             if status == ConnectionStatus::Connected {
                 if ui.button("Disconnect").clicked() {
                     self.terminal.disconnect();
                 }
-            } else if ui.button("Connect").clicked() {
-                self.terminal.connect();
+            } else {
+                // Show "Connect" button when there's a session selected.
+                let can_connect = self.sessions.selected_id.is_some();
+                if ui.add_enabled(can_connect, egui::Button::new("Connect")).clicked() && can_connect {
+                    if let Some(ref sid) = self.sessions.selected_id {
+                        if let Some(profile) = self.sessions.store.find(sid) {
+                            self.terminal.rebind_and_connect(profile);
+                            // Switch to Terminal tab after connect.
+                            self.tab = Tab::Terminal;
+                        }
+                    }
+                }
             }
         });
     }
@@ -271,9 +402,13 @@ impl eframe::App for HornApp {
             });
         });
 
+        // Process keyboard input (must come before rendering so keys don't affect UI widgets).
+        if self.tab == Tab::Terminal {
+            self.handle_keyboard_input(ctx);
+        }
+
         match self.tab {
             Tab::Terminal => {
-                self.handle_keyboard_input(ctx);
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(18, 18, 18)))
                     .show(ctx, |ui| {
@@ -302,6 +437,11 @@ impl eframe::App for HornApp {
                 });
                 if self.macros.show_add_dialog {
                     self.macros.add_dialog_ui(ctx);
+                }
+
+                // Handle pending macro payload after rendering the Macros tab.
+                if let Some(payload) = self.macros.pending_payload.take() {
+                    self.terminal.send_payload(payload);
                 }
             }
         }

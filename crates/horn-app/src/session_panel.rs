@@ -95,13 +95,16 @@ impl SessionPanelState {
     // ── Public UI methods ─────────────────────
 
     /// Render the session **list** into the given Ui (called from parent).
-    pub fn list_ui(&mut self, ui: &mut egui::Ui) {
+    /// Returns `true` if the user selected a different session.
+    pub fn list_ui(&mut self, ui: &mut egui::Ui) -> bool {
         ui.heading("Session Profiles");
         ui.separator();
 
+        let mut changed = false;
+
         if self.store.sessions.is_empty() {
             ui.label("No sessions yet.");
-            return;
+            return changed;
         }
 
         for profile in &self.store.sessions {
@@ -127,8 +130,11 @@ impl SessionPanelState {
             let selected = self.selected_id.as_deref() == Some(&profile.id);
             if ui.selectable_label(selected, &label).clicked() {
                 self.selected_id = Some(profile.id.clone());
+                changed = true;
             }
         }
+
+        changed
     }
 
     /// Render the add-dialog as a **modal area**. Call from within an egui::Area block.
