@@ -16,11 +16,12 @@ UART → Console(ConPTY) → SSH → Macro/Session UI
 | Phase 1b | horn-terminal (AnsiParser/ScreenBuffer) | ✅ 完成 | 20/20 tests pass | baseline |
 | Phase 2 | horn-console (ConPTY) | ✅ 完成(本地模型出初稿,但 cross-compile 42 錯誤;架構師直接重寫 console_transport_windows.rs 修正) | native build/test 7/7 pass + workspace build pass + cross-compile 0 errors | 見下方 commit |
 | Phase 3 | horn-transport (SshTransport / russh) | ✅ 完成(本地模型初稿型別不符實際 russh 0.65 API 且未註冊模組;架構師重新核對 API 並重寫 ssh_handler.rs/ssh_transport.rs 修正) | native build/test 15/15 pass(含5個SSH新測試) + workspace build pass + cross-compile 0 errors(需 brew install nasm) | 3b158bf |
-| Phase 4 | Macro / Session UI | ⬜ 未開始 | - | - |
+| Phase 4 | horn-macro (巨集引擎) + horn-core (Session/DPAPI) | ✅ 基礎完成 | native build/test 全綠(horn-macro 9/9, horn-core 13/13, workspace 64/64 全通過) + cross-compile 0 errors | 見下方 commit |
 
-## 當前任務細節(Phase 3 — SSH Transport)✅ 已完成
-- 詳細過程、問題與修正見 `docs/phase3-ssh-report.md`
-- 下一步:Phase 4 — Macro / Session UI(或先補 Phase 3 待辦:真實 SSH 伺服器整合測試、known_hosts、DPAPI 密碼儲存)
+## 當前任務細節(Phase 4 — Macro 引擎 + Session/DPAPI)✅ 基礎完成
+- `horn-macro`:新 crate,定義 `MacroType`{Text/Hex/Sequence}、`SequenceStep`、變數替換(`${timestamp}`/`${date}`/`${counter}`)、MacroStore 載入/儲存。子 agent 初稿 JSON 序列化測試斷言與 pretty-print 格式不符(多了空白)→ 架構師修正斷言字串,9/9 測試通過。
+- `horn-core`:新增 `session.rs`(SessionProfile CRUD、SecureStoreError)與 `secure_store_windows.rs`(DPAPI CryptProtectData/CryptUnprotectData 加密儲存,`#[cfg(windows)]` 限定;macOS 走 stub)。子 agent 初稿對 windows crate 0.58 API 判斷錯誤(`DATA_BLOB`→實際是 `CRYPT_INTEGER_BLOB`;`CRYPTPROTECT_PROMPTSTRUCT` 位於 `Security::Cryptography` 而非 `Security`;回傳值是 `windows_core::Result<()>` 非 BOOL,無 `.IsOK()`;`LocalFree` 需要 `HLOCAL` 包裝而非裸指標;UTF-16 解碼改用安全的 byte-pair 重建法避免對齊 UB)→ 架構師逐一核對官方 crate 原始碼修正,cross-compile 0 errors。
+- 下一步:egui MacroPanel(巨集清單/編輯/觸發 UI)與 SessionManager UI(連線設定 CRUD、密碼輸入框)。
 
 ## 斷電後接續指令
 重開機、重新啟動 Hermes 後,直接對我說:

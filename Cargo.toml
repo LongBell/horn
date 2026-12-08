@@ -5,6 +5,7 @@ members = [
     "crates/horn-app",
     "crates/horn-terminal",
     "crates/horn-console",
+    "crates/horn-macro",
 ]
 resolver = "2"
 
