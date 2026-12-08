@@ -87,23 +87,6 @@ impl TerminalState {
         }
     }
 
-    fn connect(&mut self) {
-        *self.status.lock() = ConnectionStatus::Connecting;
-        match self.transport.as_mut() {
-            Some(t) => {
-                let result = self.rt.block_on(t.connect());
-                *self.status.lock() = match result {
-                    Ok(()) => ConnectionStatus::Connected,
-                    Err(e) => {
-                        eprintln!("horn-app: connect failed: {e}");
-                        ConnectionStatus::Disconnected
-                    }
-                };
-            }
-            None => *self.status.lock() = ConnectionStatus::Disconnected,
-        }
-    }
-
     fn disconnect(&mut self) {
         if let Some(t) = self.transport.as_mut() {
             t.disconnect();
