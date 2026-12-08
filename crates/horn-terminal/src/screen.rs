@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 
-/// A single ANSI colour slot — basic 16 colours + default.
+/// A single ANSI colour slot — basic 16 colours + 256-indexed + 24-bit truecolor + default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Color {
     /// Colour is "terminal default" (not overridden by SGR).
@@ -26,6 +26,10 @@ pub enum Color {
     BrightMagenta,
     BrightCyan,
     BrightWhite,
+    /// 256-colour indexed palette slot (`\x1b[38;5;Nm` / `\x1b[48;5;Nm`).
+    Indexed(u8),
+    /// 24-bit truecolor (`\x1b[38;2;r;g;bm` / `\x1b[48;2;r;g;bm`).
+    Rgb(u8, u8, u8),
 }
 
 impl Color {
@@ -79,6 +83,77 @@ impl Color {
             _ => None,
         }
     }
+
+    /// Resolve this colour to a concrete 24-bit RGB triple, using the standard
+    /// xterm 256-colour palette for named/indexed slots. `Default` resolves to
+    /// `None` — callers should substitute their own theme default.
+    pub fn to_rgb24(&self) -> Option<(u8, u8, u8)> {
+        match self {
+            Color::Default => None,
+            Color::Black => Some((0, 0, 0)),
+            Color::Red => Some((205, 49, 49)),
+            Color::Green => Some((13, 188, 121)),
+            Color::Yellow => Some((229, 229, 16)),
+            Color::Blue => Some((36, 114, 200)),
+            Color::Magenta => Some((188, 63, 188)),
+            Color::Cyan => Some((17, 168, 205)),
+            Color::White => Some((229, 229, 229)),
+            Color::BrightBlack => Some((102, 102, 102)),
+            Color::BrightRed => Some((241, 76, 76)),
+            Color::BrightGreen => Some((35, 209, 139)),
+            Color::BrightYellow => Some((245, 245, 67)),
+            Color::BrightBlue => Some((59, 142, 234)),
+            Color::BrightMagenta => Some((214, 112, 214)),
+            Color::BrightCyan => Some((41, 184, 219)),
+            Color::BrightWhite => Some((255, 255, 255)),
+            Color::Indexed(idx) => Some(indexed_to_rgb(*idx)),
+            Color::Rgb(r, g, b) => Some((*r, *g, *b)),
+        }
+    }
+}
+
+/// Map a 256-colour xterm palette index to its standard 24-bit RGB value.
+///
+/// * 0-15: the 16 basic ANSI colours (same values as [`Color::to_rgb24`]).
+/// * 16-231: a 6×6×6 colour cube (`16 + 36r + 6g + b`).
+/// * 232-255: a 24-step grayscale ramp.
+pub fn indexed_to_rgb(idx: u8) -> (u8, u8, u8) {
+    const BASIC: [(u8, u8, u8); 16] = [
+        (0, 0, 0),
+        (205, 49, 49),
+        (13, 188, 121),
+        (229, 229, 16),
+        (36, 114, 200),
+        (188, 63, 188),
+        (17, 168, 205),
+        (229, 229, 229),
+        (102, 102, 102),
+        (241, 76, 76),
+        (35, 209, 139),
+        (245, 245, 67),
+        (59, 142, 234),
+        (214, 112, 214),
+        (41, 184, 219),
+        (255, 255, 255),
+    ];
+    if idx < 16 {
+        BASIC[idx as usize]
+    } else if idx < 232 {
+        let n = idx - 16;
+        let r = n / 36;
+        let g = (n % 36) / 6;
+        let b = n % 6;
+        // xterm's 6-step cube levels: 0, 95, 135, 175, 215, 255.
+        let step = |v: u8| -> u8 {
+            if v == 0 { 0 } else { 55 + v * 40 }
+        };
+        (step(r), step(g), step(b))
+    } else {
+        // 232..=255: grayscale ramp, 8..238 in steps of 10.
+        let level = 8 + (idx - 232) as u16 * 10;
+        let v = level.min(255) as u8;
+        (v, v, v)
+    }
 }
 
 /// A single cell in the screen buffer.
@@ -90,6 +165,12 @@ pub struct Cell {
     pub fg: Color,
     /// Background colour.
     pub bg: Color,
+    /// Bold / increased intensity (SGR 1).
+    pub bold: bool,
+    /// Underline (SGR 4).
+    pub underline: bool,
+    /// Reverse video — fg/bg swapped when rendering (SGR 7).
+    pub reverse: bool,
 }
 
 impl Default for Cell {
@@ -98,6 +179,9 @@ impl Default for Cell {
             ch: ' ',
             fg: Color::Default,
             bg: Color::Default,
+            bold: false,
+            underline: false,
+            reverse: false,
         }
     }
 }
@@ -125,6 +209,51 @@ impl Default for CursorState {
     }
 }
 
+/// Visual cursor rendering style set via DECSCUSR (`CSI Ps SP q`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorStyle {
+    BlinkBlock,
+    SteadyBlock,
+    BlinkUnderline,
+    SteadyUnderline,
+    BlinkBar,
+    SteadyBar,
+}
+
+impl Default for CursorStyle {
+    fn default() -> Self {
+        CursorStyle::BlinkBlock
+    }
+}
+
+impl CursorStyle {
+    /// Decode the DECSCUSR `Ps` parameter (0/1 = blink block, 2 = steady block,
+    /// 3 = blink underline, 4 = steady underline, 5 = blink bar, 6 = steady bar).
+    pub fn from_decscusr(ps: u32) -> Self {
+        match ps {
+            0 | 1 => CursorStyle::BlinkBlock,
+            2 => CursorStyle::SteadyBlock,
+            3 => CursorStyle::BlinkUnderline,
+            4 => CursorStyle::SteadyUnderline,
+            5 => CursorStyle::BlinkBar,
+            6 => CursorStyle::SteadyBar,
+            _ => CursorStyle::BlinkBlock,
+        }
+    }
+}
+
+/// Mouse-reporting protocol currently requested by the remote application via
+/// DECSET, if any. `None` means mouse events should not be sent to the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MouseReportMode {
+    #[default]
+    None,
+    /// Normal X10/VT200 mouse reporting (DECSET 1000/1002/1003), legacy coords.
+    Normal,
+    /// SGR extended mouse reporting (DECSET 1006) — supports coords > 223.
+    Sgr,
+}
+
 /// A screen buffer with scrollback support.
 ///
 /// * `grid[row][col]` stores the cell at that position.
@@ -142,10 +271,23 @@ pub struct ScreenBuffer {
     /// or clearing regions.
     pub(crate) default_fg: Color,
     pub(crate) default_bg: Color,
+    pub(crate) default_bold: bool,
+    pub(crate) default_underline: bool,
+    pub(crate) default_reverse: bool,
     /// Historical rows that scrolled above the visible area.
     scrollback: VecDeque<Vec<Cell>>,
     /// Maximum number of scrollback rows (0 = unlimited).
     max_scrollback: usize,
+    /// `true` while the alternate screen buffer (DECSET 47/1047/1049) is active.
+    alt_mode: bool,
+    /// Saved primary-screen grid + cursor while in alternate-screen mode.
+    saved_primary: Option<(Vec<Vec<Cell>>, CursorState)>,
+    /// Current text cursor rendering style (DECSCUSR).
+    pub cursor_style: CursorStyle,
+    /// `true` when bracketed paste mode is enabled (DECSET 2004).
+    pub bracketed_paste: bool,
+    /// Current mouse-reporting protocol requested by the remote app.
+    pub mouse_report_mode: MouseReportMode,
 }
 
 impl ScreenBuffer {
@@ -163,8 +305,16 @@ impl ScreenBuffer {
             cursor: CursorState::default(),
             default_fg: Color::Default,
             default_bg: Color::Default,
+            default_bold: false,
+            default_underline: false,
+            default_reverse: false,
             scrollback: VecDeque::new(),
             max_scrollback,
+            alt_mode: false,
+            saved_primary: None,
+            cursor_style: CursorStyle::default(),
+            bracketed_paste: false,
+            mouse_report_mode: MouseReportMode::default(),
         }
     }
 
@@ -248,6 +398,9 @@ impl ScreenBuffer {
         cell.ch = ch;
         cell.fg = self.default_fg;
         cell.bg = self.default_bg;
+        cell.bold = self.default_bold;
+        cell.underline = self.default_underline;
+        cell.reverse = self.default_reverse;
         self.grid[row][col] = cell;
         self.cursor.col += 1;
     }
@@ -348,10 +501,13 @@ impl ScreenBuffer {
     // Attribute helpers
     // ------------------------------------------------------------------
 
-    /// Apply SGR reset — restore default foreground/background.
+    /// Apply SGR reset — restore default foreground/background/attributes.
     pub fn apply_sgr_reset(&mut self) {
         self.default_fg = Color::Default;
         self.default_bg = Color::Default;
+        self.default_bold = false;
+        self.default_underline = false;
+        self.default_reverse = false;
     }
 
     /// Set foreground colour from a raw SGR parameter value.
@@ -366,6 +522,105 @@ impl ScreenBuffer {
         if let Some(c) = Color::from_sgr_param(code) {
             self.default_bg = c;
         }
+    }
+
+    /// Set the foreground to a 256-colour indexed palette slot (SGR `38;5;N`).
+    pub fn apply_sgr_fg_indexed(&mut self, idx: u8) {
+        self.default_fg = Color::Indexed(idx);
+    }
+
+    /// Set the background to a 256-colour indexed palette slot (SGR `48;5;N`).
+    pub fn apply_sgr_bg_indexed(&mut self, idx: u8) {
+        self.default_bg = Color::Indexed(idx);
+    }
+
+    /// Set the foreground to a 24-bit truecolor value (SGR `38;2;r;g;b`).
+    pub fn apply_sgr_fg_rgb(&mut self, r: u8, g: u8, b: u8) {
+        self.default_fg = Color::Rgb(r, g, b);
+    }
+
+    /// Set the background to a 24-bit truecolor value (SGR `48;2;r;g;b`).
+    pub fn apply_sgr_bg_rgb(&mut self, r: u8, g: u8, b: u8) {
+        self.default_bg = Color::Rgb(r, g, b);
+    }
+
+    /// Reset the foreground colour to terminal default (SGR 39).
+    pub fn apply_sgr_fg_default(&mut self) {
+        self.default_fg = Color::Default;
+    }
+
+    /// Reset the background colour to terminal default (SGR 49).
+    pub fn apply_sgr_bg_default(&mut self) {
+        self.default_bg = Color::Default;
+    }
+
+    /// Set/clear bold (SGR 1 / 22).
+    pub fn set_bold(&mut self, on: bool) {
+        self.default_bold = on;
+    }
+
+    /// Set/clear underline (SGR 4 / 24).
+    pub fn set_underline(&mut self, on: bool) {
+        self.default_underline = on;
+    }
+
+    /// Set/clear reverse video (SGR 7 / 27).
+    pub fn set_reverse(&mut self, on: bool) {
+        self.default_reverse = on;
+    }
+
+    // ------------------------------------------------------------------
+    // Alternate screen buffer (DECSET/DECRST 47 / 1047 / 1049)
+    // ------------------------------------------------------------------
+
+    /// Switch to the alternate screen buffer, saving the primary screen's
+    /// grid and cursor. The alternate screen starts blank. No-op if already
+    /// in alternate mode.
+    pub fn enter_alternate_screen(&mut self) {
+        if self.alt_mode {
+            return;
+        }
+        let empty_row = vec![Cell::default(); self.cols];
+        let blank_grid: Vec<Vec<Cell>> = (0..self.rows).map(|_| empty_row.clone()).collect();
+        let saved_grid = std::mem::replace(&mut self.grid, blank_grid);
+        let saved_cursor = self.cursor;
+        self.saved_primary = Some((saved_grid, saved_cursor));
+        self.cursor = CursorState::default();
+        self.alt_mode = true;
+    }
+
+    /// Restore the primary screen buffer and cursor. No-op if not in
+    /// alternate mode.
+    pub fn exit_alternate_screen(&mut self) {
+        if let Some((grid, cursor)) = self.saved_primary.take() {
+            self.grid = grid;
+            self.cursor = cursor;
+            self.alt_mode = false;
+        }
+    }
+
+    /// `true` while the alternate screen buffer is active.
+    pub fn is_alternate_screen(&self) -> bool {
+        self.alt_mode
+    }
+
+    // ------------------------------------------------------------------
+    // Cursor style / bracketed paste / mouse reporting mode setters
+    // ------------------------------------------------------------------
+
+    /// Apply a DECSCUSR cursor-style parameter.
+    pub fn set_cursor_style(&mut self, ps: u32) {
+        self.cursor_style = CursorStyle::from_decscusr(ps);
+    }
+
+    /// Enable/disable bracketed paste mode (DECSET/DECRST 2004).
+    pub fn set_bracketed_paste(&mut self, on: bool) {
+        self.bracketed_paste = on;
+    }
+
+    /// Set the mouse-reporting mode (DECSET/DECRST 1000/1002/1003/1006).
+    pub fn set_mouse_report_mode(&mut self, mode: MouseReportMode) {
+        self.mouse_report_mode = mode;
     }
 
     // ------------------------------------------------------------------

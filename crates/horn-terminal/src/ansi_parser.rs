@@ -50,10 +50,11 @@ impl Perform for AnsiParser {
     /// `params` holds the numeric parameters (§ 5.4.1 in ECMA-48).
     /// In vte 0.15, `Params` is just `Params` (no lifetime), with each row as `&[u16]`.
     /// `action` is the final byte (e.g. 'A' for CUU, 'J' for ED, etc.).
-    fn csi_dispatch(&mut self, params: &Params, _intermediates: &[u8], _ignore: bool, action: char) {
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
         // Collect params into a Vec<u32>: one value per top-level (semicolon
         // separated) CSI parameter, taking the first sub-value of each
-        // (colon-separated sub-params, e.g. truecolor SGR, are not used here).
+        // (colon-separated sub-params are rare in practice for the sequences
+        // we handle here).
         let p: Vec<u32> = params
             .iter()
             .map(|row| row.first().copied().unwrap_or(0) as u32)
@@ -118,23 +119,102 @@ impl Perform for AnsiParser {
                 }
             }
 
-            // ---- SGR (Select Graphic Rendition) — colour only ----
+            // ---- SGR (Select Graphic Rendition) ----
             'm' => {
-                let params = &p;
-                if params.is_empty() {
+                if p.is_empty() {
                     // ESC[m with no params → reset.
                     self.screen.apply_sgr_reset();
                 } else {
-                    for &code in params.iter() {
+                    let mut i = 0;
+                    while i < p.len() {
+                        let code = p[i];
                         match code {
                             0 => self.screen.apply_sgr_reset(),
+                            1 => self.screen.set_bold(true),
+                            22 => self.screen.set_bold(false),
+                            4 => self.screen.set_underline(true),
+                            24 => self.screen.set_underline(false),
+                            7 => self.screen.set_reverse(true),
+                            27 => self.screen.set_reverse(false),
                             30..=37 => self.screen.apply_sgr_fg(code),
                             40..=47 => self.screen.apply_sgr_bg(code),
                             // Bright colours (90-97 fg, 100-107 bg)
                             90..=97 => self.screen.apply_sgr_fg(code),
                             100..=107 => self.screen.apply_sgr_bg(code),
-                            _ => {} // skip unsupported SGR (bold, underline, 256-col, truecolor…)
+                            39 => self.screen.apply_sgr_fg_default(),
+                            49 => self.screen.apply_sgr_bg_default(),
+                            // Extended colour: 38;5;N / 48;5;N (256-indexed),
+                            // 38;2;r;g;b / 48;2;r;g;b (24-bit truecolor).
+                            38 | 48 => {
+                                let mode = p.get(i + 1).copied();
+                                match mode {
+                                    Some(5) => {
+                                        if let Some(&idx) = p.get(i + 2) {
+                                            let idx = idx as u8;
+                                            if code == 38 {
+                                                self.screen.apply_sgr_fg_indexed(idx);
+                                            } else {
+                                                self.screen.apply_sgr_bg_indexed(idx);
+                                            }
+                                            i += 2;
+                                        }
+                                    }
+                                    Some(2) => {
+                                        if let (Some(&r), Some(&g), Some(&b)) =
+                                            (p.get(i + 2), p.get(i + 3), p.get(i + 4))
+                                        {
+                                            let (r, g, b) = (r as u8, g as u8, b as u8);
+                                            if code == 38 {
+                                                self.screen.apply_sgr_fg_rgb(r, g, b);
+                                            } else {
+                                                self.screen.apply_sgr_bg_rgb(r, g, b);
+                                            }
+                                            i += 4;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ => {} // skip unsupported SGR codes (italic, blink, strike…)
                         }
+                        i += 1;
+                    }
+                }
+            }
+
+            // ---- DECSCUSR — Set Cursor Style.  CSI Ps SP q ----
+            'q' if intermediates == [b' '] => {
+                self.screen.set_cursor_style(param(0, 1));
+            }
+
+            // ---- DECSET / DECRST — private mode set/reset.  CSI ? Pm h|l ----
+            'h' | 'l' if intermediates == [b'?'] => {
+                let enable = action == 'h';
+                for &code in p.iter() {
+                    match code {
+                        47 | 1047 | 1049 => {
+                            if enable {
+                                self.screen.enter_alternate_screen();
+                            } else {
+                                self.screen.exit_alternate_screen();
+                            }
+                        }
+                        2004 => self.screen.set_bracketed_paste(enable),
+                        1000 | 1002 | 1003 => {
+                            self.screen.set_mouse_report_mode(if enable {
+                                crate::screen::MouseReportMode::Normal
+                            } else {
+                                crate::screen::MouseReportMode::None
+                            });
+                        }
+                        1006 => {
+                            self.screen.set_mouse_report_mode(if enable {
+                                crate::screen::MouseReportMode::Sgr
+                            } else {
+                                crate::screen::MouseReportMode::None
+                            });
+                        }
+                        _ => {} // ignore unsupported private modes
                     }
                 }
             }
@@ -416,5 +496,126 @@ mod tests {
         for c in 0..10 {
             assert_eq!(parser.screen().grid[2][c].ch, ' ');
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Test 9: 256-colour indexed and 24-bit truecolor SGR
+    // ------------------------------------------------------------------
+    #[test]
+    fn test_sgr_256_and_truecolor() {
+        let mut parser = AnsiParser::new(5, 20);
+
+        // 256-indexed foreground (orange-ish, idx 208).
+        parser.feed(b"\x1b[38;5;208m");
+        assert_eq!(parser.screen().default_fg, crate::Color::Indexed(208));
+        parser.feed(b"X");
+        assert_eq!(parser.screen().grid[0][0].fg, crate::Color::Indexed(208));
+
+        // 24-bit truecolor background.
+        parser.feed(b"\x1b[48;2;10;20;30m");
+        assert_eq!(parser.screen().default_bg, crate::Color::Rgb(10, 20, 30));
+        parser.feed(b"Y");
+        assert_eq!(parser.screen().grid[0][1].bg, crate::Color::Rgb(10, 20, 30));
+
+        // Reset and default fg/bg (39/49).
+        parser.feed(b"\x1b[0m\x1b[39m\x1b[49m");
+        assert_eq!(parser.screen().default_fg, crate::Color::Default);
+        assert_eq!(parser.screen().default_bg, crate::Color::Default);
+    }
+
+    // ------------------------------------------------------------------
+    // Test 10: bold / underline / reverse attributes
+    // ------------------------------------------------------------------
+    #[test]
+    fn test_sgr_text_attributes() {
+        let mut parser = AnsiParser::new(5, 20);
+        parser.feed(b"\x1b[1;4;7mZ");
+        let cell = parser.screen().grid[0][0];
+        assert!(cell.bold);
+        assert!(cell.underline);
+        assert!(cell.reverse);
+
+        parser.feed(b"\x1b[22;24;27mZ");
+        let cell = parser.screen().grid[0][1];
+        assert!(!cell.bold);
+        assert!(!cell.underline);
+        assert!(!cell.reverse);
+    }
+
+    // ------------------------------------------------------------------
+    // Test 11: alternate screen buffer (DECSET 1049)
+    // ------------------------------------------------------------------
+    #[test]
+    fn test_alternate_screen_buffer() {
+        let mut parser = AnsiParser::new(5, 20);
+        parser.feed(b"primary text");
+        assert!(!parser.screen().is_alternate_screen());
+
+        // Enter alt screen: should start blank, cursor reset.
+        parser.feed(b"\x1b[?1049h");
+        assert!(parser.screen().is_alternate_screen());
+        assert_eq!(parser.screen().grid[0][0].ch, ' ');
+        assert_eq!(parser.screen().cursor_col(), 0);
+
+        parser.feed(b"alt text");
+        assert_eq!(parser.screen().grid[0][0].ch, 'a');
+
+        // Exit: primary content + cursor restored, alt text gone.
+        parser.feed(b"\x1b[?1049l");
+        assert!(!parser.screen().is_alternate_screen());
+        assert_eq!(parser.screen().grid[0][0].ch, 'p');
+        assert_eq!(parser.screen().cursor_col(), 12); // after "primary text"
+    }
+
+    // ------------------------------------------------------------------
+    // Test 12: bracketed paste mode + mouse reporting mode toggles
+    // ------------------------------------------------------------------
+    #[test]
+    fn test_bracketed_paste_and_mouse_modes() {
+        let mut parser = AnsiParser::new(5, 20);
+        assert!(!parser.screen().bracketed_paste);
+        parser.feed(b"\x1b[?2004h");
+        assert!(parser.screen().bracketed_paste);
+        parser.feed(b"\x1b[?2004l");
+        assert!(!parser.screen().bracketed_paste);
+
+        assert_eq!(parser.screen().mouse_report_mode, crate::MouseReportMode::None);
+        parser.feed(b"\x1b[?1000h");
+        assert_eq!(parser.screen().mouse_report_mode, crate::MouseReportMode::Normal);
+        parser.feed(b"\x1b[?1006h");
+        assert_eq!(parser.screen().mouse_report_mode, crate::MouseReportMode::Sgr);
+        parser.feed(b"\x1b[?1006l");
+        assert_eq!(parser.screen().mouse_report_mode, crate::MouseReportMode::None);
+    }
+
+    // ------------------------------------------------------------------
+    // Test 13: DECSCUSR cursor style
+    // ------------------------------------------------------------------
+    #[test]
+    fn test_decscusr_cursor_style() {
+        let mut parser = AnsiParser::new(5, 20);
+        assert_eq!(parser.screen().cursor_style, crate::CursorStyle::BlinkBlock);
+        parser.feed(b"\x1b[6 q"); // steady bar
+        assert_eq!(parser.screen().cursor_style, crate::CursorStyle::SteadyBar);
+        parser.feed(b"\x1b[4 q"); // steady underline
+        assert_eq!(parser.screen().cursor_style, crate::CursorStyle::SteadyUnderline);
+    }
+
+    // ------------------------------------------------------------------
+    // Test 14: 256-colour palette resolution (basic / cube / grayscale)
+    // ------------------------------------------------------------------
+    #[test]
+    fn test_indexed_to_rgb_palette() {
+        use crate::indexed_to_rgb;
+        // Basic 16: index 1 = Red.
+        assert_eq!(indexed_to_rgb(1), (205, 49, 49));
+        // Colour cube: index 16 = (0,0,0) corner of the cube.
+        assert_eq!(indexed_to_rgb(16), (0, 0, 0));
+        // Colour cube: index 231 = white corner (r=g=b=5 -> 255,255,255).
+        assert_eq!(indexed_to_rgb(231), (255, 255, 255));
+        // Grayscale ramp starts at 232 -> level 8.
+        assert_eq!(indexed_to_rgb(232), (8, 8, 8));
+        // Grayscale ramp ends at 255 -> level 238.
+        assert_eq!(indexed_to_rgb(255), (238, 238, 238));
     }
 }

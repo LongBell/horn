@@ -11,5 +11,5 @@
 mod screen;
 pub mod ansi_parser;
 
-pub use screen::{Cell, Color, ScreenBuffer};
+pub use screen::{Cell, Color, CursorStyle, MouseReportMode, ScreenBuffer, indexed_to_rgb};
 pub use ansi_parser::AnsiParser;

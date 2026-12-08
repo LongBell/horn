@@ -22,6 +22,19 @@ UART → Console(ConPTY) → SSH → Macro/Session UI
 | Phase 5 清理 | horn-app dead_code 警告清除(移除未用的舊 `connect()` 方法) | ✅ 完成 | cargo check --package horn-app 0 warnings(殘留 horn-terminal/horn-transport 既存 dead_code,非本次範圍) | ab775a3 |
 | Phase 6 | horn-transport (SSH known_hosts 主機金鑰驗證 + TOFU) | ✅ 完成 | native build/test workspace 73/73 pass(新增9個測試) + cross-compile 0 errors,無新增 warning | 7dd509e |
 | Phase 7 | horn-transport + horn-app(HostKeyUnknown 事件串接到 UI,取代 TOFU 環境變數 stub) | ✅ 完成 | native build/test workspace 75/75 pass + cross-compile 0 errors,無新增 warning | 見下方 commit |
+| Phase 8 | horn-terminal(xterm-256color: 256色/truecolor SGR、bold/underline/reverse、alt screen、bracketed paste、mouse report mode、DECSCUSR)+ horn-app 渲染對接 | ✅ 完成 | native build/test workspace 79/79 pass + cross-compile(x86_64-pc-windows-gnu)0 errors,無新增 warning | 見下方 commit |
+
+## Phase 8 任務細節(xterm-256color 相容性 + 高 DPI)✅ 完成
+- `horn-terminal::Cell` 新增 `bold`/`underline`/`reverse` 欄位;`ScreenBuffer` 新增對應 `default_bold/underline/reverse` 狀態與 `set_bold/set_underline/set_reverse`。
+- SGR 解析 (`ansi_parser.rs` `'m'` 分支) 全面重寫為逐參數迴圈:支援 1/22(粗體)、4/24(底線)、7/27(反白)、38;5;N / 48;5;N(256色索引)、38;2;r;g;b / 48;2;r;g;b(24位真彩)、39/49(預設色重置)。
+- 新增 `ScreenBuffer::enter_alternate_screen`/`exit_alternate_screen`/`is_alternate_screen`,由 `CSI ?47/1047/1049 h|l`(DECSET/DECRST)觸發,對應 vim/less/htop 等全螢幕程式切換。
+- 新增 `bracketed_paste` 旗標(`CSI ?2004 h|l`)與 `mouse_report_mode`(`MouseReportMode::None/Normal/Sgr`,對應 `CSI ?1000/1002/1003/1006 h|l`),供未來貼上/滑鼠事件轉譜使用。
+- 新增 `CursorStyle` enum 與 `set_cursor_style`,解析 DECSCUSR(`CSI Ps SP q`)。
+- `horn-app::render_terminal`:`to_color32` 支援 `Color::Indexed`/`Color::Rgb`(透過既有 `to_rgb24` 256色色板/真彩轉換);新增 `brighten()` 模擬粗體增亮;繪製時依 `reverse` 欄位交換 fg/bg,依 `underline` 畫底線。
+- 高 DPI:確認 eframe/egui 0.33 預設即依作業系統回報的 `pixels_per_point` 自動縮放 UI 與字型渲染,`NativeOptions` 未覆寫此設定,故 125%/150%/200% Windows 縮放情境下無需額外程式碼即可正確縮放(字元格與游標位置皆以 `glyph_width`/`row_height` 動態量測,非硬編碼像素)。
+- 測試新增 4 項(`test_sgr_256_and_truecolor`、`test_sgr_text_attributes`、`test_alternate_screen_buffer`、`test_bracketed_paste_and_mouse_modes`、`test_decscusr_cursor_style`,共 5 項,horn-terminal 由 21/21 增至 26/26,workspace 由 75/75 增至 79/79)。
+- 驗證:`cargo test -p horn-terminal` 26/26、`cargo test --workspace` 79/79、`cargo build --workspace` 0 errors、`cargo build --workspace --target x86_64-pc-windows-gnu` 0 errors,無新增 warning。
+- 下一步建議:TRD 其餘驗收項目 ── 綠色打包/靜態連結最終驗證(release 版單一 exe 大小與相依 DLL 檢查)、`vttest` 實機逐項相容性驗證(需 Windows 環境實測,macOS 開發機無法直接跑)。
 
 ## Phase 7 任務細節(HostKeyUnknown → UI 互動對話框)✅ 完成
 - `TransportEvent::HostKeyUnknown` 新增 `respond: Option<HostKeyResponder>` 欄位。`HostKeyResponder` 包裝 `tokio::sync::oneshot::Sender<bool>`,UI 呼叫 `.respond(true/false)` 決定是否信任;手動實作 `Debug`(oneshot Sender 無 Debug)。

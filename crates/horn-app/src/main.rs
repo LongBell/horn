@@ -272,6 +272,10 @@ impl HornApp {
     fn to_color32(c: TColor) -> egui::Color32 {
         match c {
             TColor::Default => egui::Color32::from_rgb(220, 220, 220),
+            TColor::Indexed(_) | TColor::Rgb(_, _, _) => {
+                let (r, g, b) = c.to_rgb24().unwrap_or((220, 220, 220));
+                egui::Color32::from_rgb(r, g, b)
+            }
             TColor::Black => egui::Color32::BLACK,
             TColor::Red => egui::Color32::from_rgb(205, 49, 49),
             TColor::Green => egui::Color32::from_rgb(13, 188, 121),
@@ -289,6 +293,12 @@ impl HornApp {
             TColor::BrightCyan => egui::Color32::from_rgb(41, 184, 219),
             TColor::BrightWhite => egui::Color32::WHITE,
         }
+    }
+
+    /// Lighten a colour slightly to emulate "bold = increased intensity".
+    fn brighten(c: egui::Color32) -> egui::Color32 {
+        let boost = |v: u8| -> u8 { (v as u16 + 40).min(255) as u8 };
+        egui::Color32::from_rgb(boost(c.r()), boost(c.g()), boost(c.b()))
     }
 
     /// Map a non-text egui key event (with modifiers) to the bytes to send.
@@ -453,16 +463,31 @@ impl HornApp {
                     break;
                 }
                 let cell_rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(char_w, row_h));
-                if cell.bg != TColor::Default {
-                    painter.rect_filled(cell_rect, 0.0, Self::to_color32(cell.bg));
+                // Reverse video swaps fg/bg for this cell.
+                let (mut fg, mut bg) = (cell.fg, cell.bg);
+                if cell.reverse {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                if bg != TColor::Default {
+                    painter.rect_filled(cell_rect, 0.0, Self::to_color32(bg));
                 }
                 if cell.ch != ' ' {
+                    let mut fg_color = Self::to_color32(fg);
+                    if cell.bold {
+                        fg_color = Self::brighten(fg_color);
+                    }
                     painter.text(
                         egui::pos2(x, y),
                         egui::Align2::LEFT_TOP,
                         cell.ch,
                         font_id.clone(),
-                        Self::to_color32(cell.fg),
+                        fg_color,
+                    );
+                }
+                if cell.underline {
+                    painter.line_segment(
+                        [egui::pos2(x, y + row_h - 2.0), egui::pos2(x + char_w, y + row_h - 2.0)],
+                        egui::Stroke::new(1.0_f32, Self::to_color32(fg)),
                     );
                 }
                 if row_idx == cursor_row && col_idx == cursor_col {
