@@ -18,6 +18,8 @@ UART → Console(ConPTY) → SSH → Macro/Session UI
 | Phase 3 | horn-transport (SshTransport / russh) | ✅ 完成(本地模型初稿型別不符實際 russh 0.65 API 且未註冊模組;架構師重新核對 API 並重寫 ssh_handler.rs/ssh_transport.rs 修正) | native build/test 15/15 pass(含5個SSH新測試) + workspace build pass + cross-compile 0 errors(需 brew install nasm) | 3b158bf |
 | Phase 4 | horn-macro (巨集引擎) + horn-core (Session/DPAPI) | ✅ 基礎完成 | native build/test 全綠(horn-macro 9/9, horn-core 13/13, workspace 64/64 全通過) + cross-compile 0 errors | f884bb7 |
 | Phase 4 UI | horn-app (Terminal 畫面 + SessionPanel + MacroPanel) | ✅ 完成 | cargo check/build --package horn-app 0 errors + cargo test --workspace 64/64 pass + cross-compile x86_64-pc-windows-gnu release 0 errors | b31358d |
+| Phase 5 | horn-app (SessionManager 真實連線 + MacroPanel 真實發送) | ✅ 完成 | cargo check/build 0 errors + workspace 64/64 pass + cross-compile 0 errors | 4676964 |
+| Phase 5 清理 | horn-app dead_code 警告清除(移除未用的舊 `connect()` 方法) | ✅ 完成 | cargo check --package horn-app 0 warnings(殘留 horn-terminal/horn-transport 既存 dead_code,非本次範圍) | ab775a3 |
 
 ## 當前任務細節(Phase 4 — Macro 引擎 + Session/DPAPI)✅ 基礎完成
 - `horn-macro`:新 crate,定義 `MacroType`{Text/Hex/Sequence}、`SequenceStep`、變數替換(`${timestamp}`/`${date}`/`${counter}`)、MacroStore 載入/儲存。子 agent 初稿 JSON 序列化測試斷言與 pretty-print 格式不符(多了空白)→ 架構師修正斷言字串,9/9 測試通過。
